@@ -1,5 +1,7 @@
 # Agentic UX Assistant
 
+[**Project and demo guide**](docs/PROJECT_GUIDE.md)
+
 An intelligent Chrome Extension that acts as an "Agentic UX Navigator," bridging the gap between browser DOM and Large Language Models (LLMs) to provide a conversational interface for web navigation.
 
 ## Features
