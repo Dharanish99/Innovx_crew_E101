@@ -1,28 +1,33 @@
 // --- CONFIGURATION ---
-const GROQ_API_KEY = "YourGroqAPIKey"; // ⚠️ SECURE KEY
+const DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant";
 const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
 
-// --- STORAGE MANAGER (Robust Fallback) ---
-const RAM_STORE = { agentState: null, savedTasks: {} }; // Fallback if chrome.storage fails
+async function getGroqConfig() {
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+        const result = await chrome.storage.local.get(['groqApiKey', 'groqModel']);
+        const apiKey = typeof result.groqApiKey === 'string' ? result.groqApiKey.trim() : '';
+        const model = typeof result.groqModel === 'string' && result.groqModel.trim()
+            ? result.groqModel.trim()
+            : DEFAULT_GROQ_MODEL;
+        return { apiKey, model };
+    }
+    return { apiKey: '', model: DEFAULT_GROQ_MODEL };
+}
 
+// --- VOLATILE STATE STORAGE (Session Storage for MV3 Service Worker) ---
 const Storage = {
     async get(keys) {
-        if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-            return await chrome.storage.local.get(keys);
+        if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session) {
+            return await chrome.storage.session.get(keys);
         }
-        console.warn("Storage API missing. Using RAM fallback.");
-        return { agentState: RAM_STORE.agentState };
+        throw new Error("chrome.storage.session is unavailable.");
     },
     async set(items) {
-        try {
-            if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-                await chrome.storage.local.set(items);
-            }
-        } catch (e) {
-            console.warn("Storage write failed (non-fatal):", e);
+        if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session) {
+            await chrome.storage.session.set(items);
+            return;
         }
-        // Always keep RAM fallback up‑to‑date
-        if (items.agentState !== undefined) RAM_STORE.agentState = items.agentState;
+        throw new Error("chrome.storage.session is unavailable.");
     }
 };
 
@@ -107,33 +112,28 @@ const TaskStorage = {
 
     // Internal helpers
     async getAllTasks() {
-        try {
-            if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-                const result = await chrome.storage.local.get([TASK_STORAGE_KEY]);
-                return result[TASK_STORAGE_KEY] || {};
-            }
-        } catch (e) {
-            console.warn("TaskStorage read failed:", e);
+        if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+            const result = await chrome.storage.local.get([TASK_STORAGE_KEY]);
+            return result[TASK_STORAGE_KEY] || {};
         }
-        return RAM_STORE.savedTasks;
+        throw new Error("chrome.storage.local is unavailable.");
     },
 
     async setAllTasks(tasks) {
-        try {
-            if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-                await chrome.storage.local.set({ [TASK_STORAGE_KEY]: tasks });
-            }
-        } catch (e) {
-            console.warn("TaskStorage write failed:", e);
+        if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+            await chrome.storage.local.set({ [TASK_STORAGE_KEY]: tasks });
+            return;
         }
-        RAM_STORE.savedTasks = tasks;
+        throw new Error("chrome.storage.local is unavailable.");
     }
 };
 // --- ORCHESTRATOR & STATE MACHINE ---
 
 // Initialize State
 chrome.runtime.onInstalled.addListener(() => {
-    Storage.set({ agentState: null });
+    Storage.set({ agentState: null }).catch((error) => {
+        console.warn("Failed to initialize session state:", error);
+    });
 });
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
@@ -175,6 +175,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             } else if (request.type === "PRUNE_OLD_TASKS") {
                 const result = await TaskStorage.pruneOldTasks();
                 sendResponse(result);
+            } else if (request.type === "OPEN_OPTIONS") {
+                await new Promise((resolve) => {
+                    chrome.runtime.openOptionsPage(() => {
+                        if (chrome.runtime.lastError) {
+                            sendResponse({ error: true, message: chrome.runtime.lastError.message });
+                        } else {
+                            sendResponse({ success: true });
+                        }
+                        resolve();
+                    });
+                });
             } else {
                 // Unknown request – still reply to avoid channel closure
                 sendResponse({ error: true, message: "Unsupported request type." });
@@ -191,6 +202,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
 async function handleGoal(payload) {
     const { userQuery, domSnapshot, isRecovery } = payload;
+
+    const { apiKey, model } = await getGroqConfig();
+    if (!apiKey) {
+        return {
+            error: true,
+            code: "MISSING_API_KEY",
+            message: "Add your API key in the extension options."
+        };
+    }
 
     // --- 1. Predictive Engine (Heuristic Layer) ---
     // If query is empty/generic, check for domain shortcuts
@@ -272,10 +292,10 @@ ${JSON.stringify(domSnapshot).substring(0, 10000)}
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "Authorization": `Bearer ${GROQ_API_KEY}`
+                "Authorization": `Bearer ${apiKey}`
             },
             body: JSON.stringify({
-                model: "llama-3.1-8b-instant",
+                model,
                 messages: [
                     { role: "system", content: systemPrompt },
                     { role: "user", content: userMessage }

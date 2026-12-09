@@ -7,7 +7,7 @@ An intelligent Chrome Extension that acts as an "Agentic UX Navigator," bridging
 ## Features
 
 -   **Semantic DOM Scanning**: Intelligently scans the page to extract meaningful interactive elements (buttons, links, inputs), stripping away noise to optimize token usage.
--   **LLM-Powered Navigation**: Utilizes Groq Cloud API (powered by models like Llama 3 or GPT-OSS-120b) to understand user intent and map it to specific on-screen elements.
+-   **LLM-Powered Navigation**: Utilizes Groq Cloud API (defaulting to `llama-3.1-8b-instant`, configurable in extension options) to understand user intent and map it to specific on-screen elements.
 -   **Natural Language Control**: Users can simply type commands like "Find the login button" or "Search for history," and the agent identifies the correct element.
 -   **Safety First**: Includes a middleware safety layer that prevents interaction with sensitive fields (passwords, credit card inputs) and warns the user.
 -   **Visual Feedback**: Highlights target elements on the page and provides a "Thinking..." state for better UX.
@@ -22,7 +22,13 @@ An intelligent Chrome Extension that acts as an "Agentic UX Navigator," bridging
 
 ## Local model setup
 
-The extension sends model requests from the browser content script. For a local demonstration, use an isolated browser profile, a synthetic page and credentials stored in an unpublished local copy. Treat that copy as local configuration and keep it out of version control.
+Model requests are sent by the extension background service worker (`background.js`) to the Groq Cloud API (`https://api.groq.com/openai/v1/chat/completions`).
+
+1.  In `chrome://extensions`, open **Extension options** for **AI Web Guide** (or click **Open Extension Options** in the sidebar if prompted).
+2.  Enter your Groq API key and optionally customize the model name (defaults to `llama-3.1-8b-instant`).
+3.  Click **Save Settings** to store them in `chrome.storage.local` within your browser profile.
+
+For local demonstrations, use an isolated browser profile and a synthetic test page. Never hardcode or commit API keys into source control.
 
 ## Usage
 

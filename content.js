@@ -2,30 +2,16 @@
  * =============================================================================
  * SECURITY ARCHITECTURE NOTE
  * =============================================================================
- * 
- * STATUS: DEMO BUILD
- * 
- * The API key below is intentionally client-side for demonstration purposes.
- * This is a deliberate decision to enable rapid prototyping and feature
- * validation without backend infrastructure complexity.
- * 
- * FOR PRODUCTION:
- * 1. Move API key to a backend proxy service (Express, Cloudflare Worker, etc.)
- * 2. Extension calls YOUR backend → backend calls Groq with server-side key
- * 3. Add user authentication and rate limiting
- * 
- * See SECURITY.md for full production migration guide.
- * 
- * Safety measures ALREADY implemented:
+ *
+ * API keys and model selection are stored locally via the extension options
+ * page (chrome.storage.local) and read exclusively by background.js.
+ *
+ * Safety measures implemented:
  * - No auto form submission
  * - Password fields blocked
- * - User confirmation required for all actions
+ * - User confirmation required for critical/multi-step actions
  * =============================================================================
  */
-
-// --- CONFIGURATION (DEMO MODE - See note above) ---
-const GROQ_API_KEY = "YourGroqAPIKey";
-const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
 
 // --- AGENT INTERFACE V4 (Elite UX) ---
 
@@ -592,6 +578,10 @@ class AgentSidebar {
     handlePlanResponse(plan) {
         if (!plan) return;
         if (plan.error) {
+            if (plan.code === 'MISSING_API_KEY') {
+                this.showMissingApiKeyPrompt();
+                return;
+            }
             this.addMessage('agent', `Oops! ${plan.message || 'Something went wrong. Please try again.'}`);
             return;
         }
@@ -646,6 +636,38 @@ class AgentSidebar {
             }
         } else if (!page_description) {
             this.addMessage('agent', guidance_text || "I looked at the page but I'm not sure what to do. Can you be more specific?");
+        }
+    }
+
+    showMissingApiKeyPrompt() {
+        const promptId = `missing-key-${this.instanceId}-${++this.buttonCounter}`;
+        const btnId = `open-options-${this.instanceId}-${this.buttonCounter}`;
+        const html = `
+            <div class="plan-card" id="${promptId}" style="border-left: 2px solid #C9A24D;">
+                <div style="font-weight: 600; color: #4E342E; margin-bottom: 6px;">API Key Required</div>
+                <div style="font-size: 13px; color: #2E2E2E; margin-bottom: 10px;">
+                    Add your API key in the extension options
+                </div>
+                <button class="action-btn" id="${btnId}" style="background: #4E342E; color: white;">Open Extension Options</button>
+            </div>
+        `;
+        this.addMessage('agent', html, true);
+
+        const openBtn = this.shadow.getElementById(btnId);
+        if (openBtn) {
+            openBtn.addEventListener('click', () => {
+                if (typeof chrome !== 'undefined' && chrome.runtime) {
+                    if (typeof chrome.runtime.openOptionsPage === 'function') {
+                        chrome.runtime.openOptionsPage();
+                    } else {
+                        chrome.runtime.sendMessage({ type: "OPEN_OPTIONS" }, () => {
+                            if (chrome.runtime.lastError) {
+                                console.error("Failed to open options page:", chrome.runtime.lastError);
+                            }
+                        });
+                    }
+                }
+            });
         }
     }
 

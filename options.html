@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Web Guide — Options</title>
+    <style>
+        :root {
+            --primary: #4E342E;
+            --secondary: #6D4C41;
+            --background: #FAF7F5;
+            --surface: #EFE8E4;
+            --text-primary: #2E2E2E;
+            --text-secondary: #6B6B6B;
+            --border: #E0D6D1;
+            --success: #2E7D32;
+            --error: #B85450;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            padding: 32px 16px;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
+            background: var(--background);
+            color: var(--text-primary);
+            line-height: 1.5;
+        }
+
+        .container {
+            max-width: 520px;
+            margin: 0 auto;
+            background: #FFFFFF;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 24px;
+            box-shadow: 0 4px 20px rgba(78, 52, 46, 0.08);
+        }
+
+        h1 {
+            margin: 0 0 6px;
+            font-size: 20px;
+            color: var(--primary);
+        }
+
+        .subtitle {
+            margin: 0 0 20px;
+            font-size: 13px;
+            color: var(--text-secondary);
+        }
+
+        .field {
+            margin-bottom: 18px;
+        }
+
+        label {
+            display: block;
+            font-size: 13px;
+            font-weight: 600;
+            margin-bottom: 6px;
+            color: var(--primary);
+        }
+
+        .input-row {
+            display: flex;
+            gap: 8px;
+        }
+
+        input[type="text"],
+        input[type="password"] {
+            width: 100%;
+            padding: 10px 12px;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            font-size: 14px;
+            font-family: inherit;
+            color: var(--text-primary);
+            background: #FFFFFF;
+        }
+
+        input:focus {
+            outline: none;
+            border-color: var(--secondary);
+        }
+
+        .hint {
+            margin-top: 6px;
+            font-size: 12px;
+            color: var(--text-secondary);
+        }
+
+        .actions {
+            display: flex;
+            gap: 10px;
+            margin-top: 20px;
+        }
+
+        button {
+            padding: 10px 16px;
+            border-radius: 6px;
+            font-size: 13px;
+            font-weight: 500;
+            cursor: pointer;
+            border: 1px solid var(--border);
+            background: var(--surface);
+            color: var(--text-primary);
+        }
+
+        button.primary {
+            background: var(--primary);
+            border-color: var(--primary);
+            color: #FFFFFF;
+        }
+
+        button.primary:hover {
+            background: var(--secondary);
+        }
+
+        button.secondary:hover {
+            background: #E5DCD7;
+        }
+
+        .status {
+            margin-top: 14px;
+            font-size: 13px;
+            min-height: 20px;
+        }
+
+        .status.success {
+            color: var(--success);
+        }
+
+        .status.error {
+            color: var(--error);
+        }
+    </style>
+</head>
+<body>
+    <main class="container">
+        <h1>AI Web Guide Options</h1>
+        <p class="subtitle">Configure your local Groq credentials and model preference. Settings are stored in your browser profile via <code>chrome.storage.local</code>.</p>
+
+        <form id="options-form">
+            <div class="field">
+                <label for="groq-api-key">Groq API Key</label>
+                <div class="input-row">
+                    <input type="password" id="groq-api-key" autocomplete="off" placeholder="gsk_...">
+                    <button type="button" id="toggle-key-visibility" class="secondary">Show</button>
+                </div>
+                <div class="hint">Stored locally in this browser profile only. Never committed to source control.</div>
+            </div>
+
+            <div class="field">
+                <label for="groq-model">Groq Model Name</label>
+                <input type="text" id="groq-model" placeholder="llama-3.1-8b-instant">
+                <div class="hint">Defaults to <code>llama-3.1-8b-instant</code> if left blank.</div>
+            </div>
+
+            <div class="actions">
+                <button type="submit" id="save-btn" class="primary">Save Settings</button>
+                <button type="button" id="clear-key-btn" class="secondary">Clear API Key</button>
+            </div>
+
+            <div id="status-message" class="status" role="status" aria-live="polite"></div>
+        </form>
+    </main>
+
+    <script src="options.js"></script>
+</body>
+</html>

@@ -4,8 +4,16 @@
     "version": "1.0",
     "description": "An Agentic UX assistant to help navigate websites.",
     "permissions": [
+        "storage",
         "activeTab"
     ],
+    "host_permissions": [
+        "https://api.groq.com/*"
+    ],
+    "background": {
+        "service_worker": "background.js"
+    },
+    "options_page": "options.html",
     "content_scripts": [
         {
             "matches": [
@@ -13,6 +21,16 @@
             ],
             "js": [
                 "content.js"
+            ]
+        }
+    ],
+    "web_accessible_resources": [
+        {
+            "resources": [
+                "sidebar.css"
+            ],
+            "matches": [
+                "<all_urls>"
             ]
         }
     ]
