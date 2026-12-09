@@ -1,9 +1,75 @@
 // --- CONFIGURATION ---
 const DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant";
 const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
+const GROQ_MAX_TOKENS = 2048;
 const ALLOWED_ACTIONS = new Set(["click", "type", "select", "scroll", "focus", "navigate", "info"]);
 const ACTIONS_ALLOWING_NULL_TARGET = new Set(["scroll", "navigate", "info"]);
 const MAX_ROADMAP_STEPS = 10;
+
+// Groq Structured Outputs support per Groq docs:
+// - strict json_schema (constrained decoding): openai/gpt-oss-20b, openai/gpt-oss-120b
+// - best-effort json_schema (strict: false): Llama 4 Scout/Maverick, Kimi K2
+// - all other models (e.g. llama-3.1-8b-instant): fall back to json_object + validatePlanResponse
+const STRICT_JSON_SCHEMA_MODELS = new Set([
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-safeguard-20b"
+]);
+
+const BEST_EFFORT_JSON_SCHEMA_MODELS = new Set([
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "moonshotai/kimi-k2-instruct",
+    "moonshotai/kimi-k2-instruct-0905"
+]);
+
+const PLAN_JSON_SCHEMA = {
+    name: "navigation_plan",
+    schema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["roadmap", "guidance_text", "clarification_needed"],
+        properties: {
+            roadmap: {
+                type: "array",
+                items: {
+                    type: "object",
+                    additionalProperties: false,
+                    required: ["step_id", "action", "target_id", "target_hint", "reasoning"],
+                    properties: {
+                        step_id: { type: "integer" },
+                        action: {
+                            type: "string",
+                            enum: ["click", "type", "select", "scroll", "focus", "navigate", "info"]
+                        },
+                        target_id: { type: ["string", "null"] },
+                        target_hint: { type: "string" },
+                        reasoning: { type: "string" }
+                    }
+                }
+            },
+            guidance_text: { type: "string" },
+            clarification_needed: { type: "boolean" }
+        }
+    }
+};
+
+function getResponseFormatForModel(model) {
+    const normalized = (model || "").trim().toLowerCase();
+    if (STRICT_JSON_SCHEMA_MODELS.has(normalized)) {
+        return {
+            type: "json_schema",
+            json_schema: { ...PLAN_JSON_SCHEMA, strict: true }
+        };
+    }
+    if (BEST_EFFORT_JSON_SCHEMA_MODELS.has(normalized)) {
+        return {
+            type: "json_schema",
+            json_schema: { ...PLAN_JSON_SCHEMA, strict: false }
+        };
+    }
+    return { type: "json_object" };
+}
 
 async function getGroqConfig() {
     if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
@@ -215,83 +281,41 @@ async function handleGoal(payload) {
         };
     }
 
-    // --- 1. Predictive Engine (Heuristic Layer) ---
-    // If query is empty/generic, check for domain shortcuts
-    let quickActions = [];
-    const url = domSnapshot && domSnapshot.length > 0 ? "current_page" : "";
-    // Ideally snapshot should include URL, but we'll use heuristics on the content if needed
-    // For now, let's assume we rely on the LLM to deduce context or add URL to snapshot in content.js later.
-    // We will inject common patterns into the prompt context.
+    const snapshotElements = Array.isArray(domSnapshot)
+        ? domSnapshot
+        : (Array.isArray(domSnapshot?.elements) ? domSnapshot.elements : []);
+    const pageContext = typeof domSnapshot?.context === 'string' ? domSnapshot.context : '';
 
-    // --- 2. Smart Guidance Prompt ---
-    const systemPrompt = `
-You are a helpful browser assistant that guides users step-by-step to complete tasks on websites.
-
-### YOUR JOB:
-1. Understand what the user wants to accomplish.
-2. Analyze the DOM SNAPSHOT - each element has a unique "id" field.
-3. Create steps that reference SPECIFIC elements from the snapshot.
-4. For EACH step, include the element's "id" so we can highlight it.
-
-### OUTPUT FORMAT (JSON):
+    // --- 1. Concise System Prompt ---
+    const systemPrompt = `You are a browser navigation assistant. Given a user goal, page context, and compact interactive DOM elements (each with an "id"), return ONLY valid JSON with this exact shape:
 {
   "roadmap": [
     {
       "step_id": 1,
       "action": "click" | "type" | "select" | "scroll" | "focus" | "navigate" | "info",
-      "target_id": "THE EXACT 'id' VALUE FROM THE SNAPSHOT",
-      "target_hint": "Human-readable description (e.g., 'the First Name input field')",
-      "reasoning": "Brief explanation of why this step is needed"
+      "target_id": "<exact element id from snapshot, or null only for scroll/navigate/info>",
+      "target_hint": "<clear human-readable description of the element>",
+      "reasoning": "<short reason for this step>"
     }
   ],
-  "guidance_text": "Friendly message explaining the plan to the user",
-  "page_description": {
-    "overview": "1-2 sentences describing the purpose of the page",
-    "main_sections": ["Section 1: description", "Section 2: description"],
-    "interactive_elements": ["Button/control 1", "Button/control 2"],
-    "forms_available": ["Form 1: purpose", "Form 2: purpose"]
-  },
+  "guidance_text": "<brief friendly summary for the user>",
   "clarification_needed": false
 }
+Rules:
+- Use only exact "id" values from the snapshot; never invent IDs.
+- Maximum 10 steps per roadmap, ordered sequentially.
+- Set "clarification_needed": true and "roadmap": [] only if the request is ambiguous or cannot be mapped to this page.`;
 
-### PAGE DESCRIPTION RULES:
-When describing a page, ALWAYS use this structure:
-- Page Overview: 1-2 sentences about the page purpose
-- Main Sections: Numbered list of major areas
-- Interactive Elements: Bulleted list of buttons, controls
-- Forms Available: Bulleted list of forms with purpose
+    const userMessage = [
+        `User Goal: "${userQuery || "What can I do here?"}"`,
+        `Mode: ${isRecovery ? "Recovery (previous step failed)" : "Standard"}`,
+        pageContext ? `Page: ${pageContext}` : "",
+        `Elements (${snapshotElements.length}): ${JSON.stringify(snapshotElements)}`
+    ].filter(Boolean).join("\n");
 
-NEVER include:
-- Element IDs or technical identifiers
-- Raw HTML or code
-- DOM, CSS, or technical terms
-- Developer jargon
-
-ALWAYS use:
-- Plain, user-friendly language
-- "appears to be" or "likely" for uncertain information
-- Clear, helpful descriptions
-
-### CRITICAL RULES:
-- target_id MUST match an "id" from the DOM snapshot exactly
-- If you can't find a matching element, set target_id to null
-- Be specific in target_hint (describe by text, position, or appearance)
-- Maximum 10 steps per roadmap
-`;
-
-    const userMessage = `
---- CONTEXT ---
-User Goal: "${userQuery || "What can I do here?"}"
-Status: ${isRecovery ? "⚠️ RECOVERY MODE (Previous step failed)" : "Standard Mode"}
-
---- DOM SNAPSHOT (Interactive Elements) ---
-${JSON.stringify(domSnapshot).substring(0, 10000)} 
-// Truncated to safe token limit
-`;
-
-    // --- 3. Call LLM ---
+    // --- 2. Call LLM (non-streaming structured output with model-aware format) ---
     try {
-        const response = await fetch(GROQ_API_URL, {
+        const callGroq = async (responseFormat) => fetch(GROQ_API_URL, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
@@ -303,11 +327,26 @@ ${JSON.stringify(domSnapshot).substring(0, 10000)}
                     { role: "system", content: systemPrompt },
                     { role: "user", content: userMessage }
                 ],
-                temperature: 0.2, // Low temp for precision
-                max_tokens: 1024,
-                response_format: { type: "json_object" } // Force JSON mode if supported or rely on prompt
+                temperature: 0.2,
+                max_tokens: GROQ_MAX_TOKENS,
+                stream: false,
+                response_format: responseFormat
             })
         });
+
+        const preferredFormat = getResponseFormatForModel(model);
+        let response = await callGroq(preferredFormat);
+
+        if (!response.ok && response.status === 400 && preferredFormat.type === "json_schema") {
+            const errorBody = await response.text();
+            if (/response_format|json_schema|structured/i.test(errorBody)) {
+                console.warn(`Model "${model}" rejected json_schema; falling back to json_object.`);
+                response = await callGroq({ type: "json_object" });
+            } else {
+                console.error('Groq API Error Response:', errorBody);
+                throw new Error(`Groq API Error: ${response.status} - ${response.statusText || 'Request failed'} - ${errorBody.substring(0, 200)}`);
+            }
+        }
 
         if (!response.ok) {
             const errorBody = await response.text();
@@ -316,18 +355,18 @@ ${JSON.stringify(domSnapshot).substring(0, 10000)}
         }
 
         const data = await response.json();
-        let content = data.choices[0].message.content;
+        let content = data.choices?.[0]?.message?.content || '';
 
         // Sanitize Markdown if present
         content = content.replace(/```json/g, '').replace(/```/g, '').trim();
 
         const rawPlan = JSON.parse(content);
-        const plan = validatePlanResponse(rawPlan, domSnapshot);
+        const plan = validatePlanResponse(rawPlan, snapshotElements);
         if (plan.error) {
             return plan;
         }
 
-        // --- 4. Save State (via Session Storage) ---
+        // --- 3. Save State (via Session Storage) ---
         const newState = {
             isActive: !plan.clarification_needed && plan.roadmap.length > 0,
             goal: userQuery,
@@ -357,12 +396,14 @@ function validatePlanResponse(rawPlan, domSnapshot) {
         };
     }
 
+    const snapshotElements = Array.isArray(domSnapshot)
+        ? domSnapshot
+        : (Array.isArray(domSnapshot?.elements) ? domSnapshot.elements : []);
+
     const validSnapshotIds = new Set(
-        Array.isArray(domSnapshot)
-            ? domSnapshot
-                .map(el => (el && typeof el.id === 'string' ? el.id.trim() : ''))
-                .filter(Boolean)
-            : []
+        snapshotElements
+            .map(el => (el && typeof el.id === 'string' ? el.id.trim() : ''))
+            .filter(Boolean)
     );
 
     const clarificationNeeded = Boolean(rawPlan.clarification_needed);

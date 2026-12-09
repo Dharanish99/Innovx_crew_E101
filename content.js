@@ -32,6 +32,13 @@ class AgentSidebar {
         // --- ORIGIN TRACKING (for site-specific chat) ---
         this.currentOrigin = window.location.origin;
 
+        // --- SNAPSHOT & MUTATION TRACKING ---
+        this.snapshotStale = false;
+        this.lastSnapshotUrl = window.location.href;
+        this.latestSnapshot = null;
+        this._staleDebounceTimer = null;
+        this._domObserver = null;
+
         // --- AUTO MODE STATE ---
         this.autoModeEnabled = false;
         this.autoExecutor = {
@@ -80,6 +87,104 @@ class AgentSidebar {
 
         // 8. Start Form Engine
         this.initFormEngine();
+
+        // 9. Observe DOM & URL changes to invalidate stale snapshots
+        this.initDomAndUrlObservers();
+    }
+
+    isExtensionNode(node) {
+        if (!node) return false;
+        if (node === this.host) return true;
+        if (this.host && typeof this.host.contains === 'function' && this.host.contains(node)) return true;
+        const el = node.nodeType === 1 ? node : node.parentElement;
+        if (!el) return false;
+        if (this.host && this.host.contains(el)) return true;
+        if (['agent-highlight-overlay', 'agent-auto-highlight', 'agent-tooltip-el'].includes(el.id)) return true;
+        if (el.classList && el.classList.contains('agent-auto-badge')) return true;
+        return false;
+    }
+
+    markSnapshotStale(reason = 'dom') {
+        this.snapshotStale = true;
+        this.lastStaleReason = reason;
+    }
+
+    takeFreshSnapshot() {
+        const snapshot = getCleanSnapshot();
+        this.latestSnapshot = snapshot;
+        this.snapshotStale = false;
+        this.lastSnapshotUrl = window.location.href;
+        return snapshot;
+    }
+
+    ensureFreshSnapshotBeforeStep() {
+        if (this.snapshotStale || window.location.href !== this.lastSnapshotUrl) {
+            this.takeFreshSnapshot();
+            return true;
+        }
+        return false;
+    }
+
+    initDomAndUrlObservers() {
+        const onUrlChange = () => {
+            if (window.location.href !== this.lastSnapshotUrl) {
+                this.markSnapshotStale('url');
+            }
+        };
+
+        window.addEventListener('popstate', onUrlChange);
+        window.addEventListener('hashchange', onUrlChange);
+        window.addEventListener('agent:urlchange', onUrlChange);
+
+        if (typeof history !== 'undefined' && !window.__agentHistoryPatched) {
+            window.__agentHistoryPatched = true;
+            ['pushState', 'replaceState'].forEach(method => {
+                if (typeof history[method] === 'function') {
+                    const original = history[method];
+                    history[method] = function (...args) {
+                        const result = original.apply(this, args);
+                        window.dispatchEvent(new Event('agent:urlchange'));
+                        return result;
+                    };
+                }
+            });
+        }
+
+        if (typeof MutationObserver === 'function' && document.body) {
+            this._domObserver = new MutationObserver((mutations) => {
+                let relevantChange = false;
+                for (const mutation of mutations) {
+                    if (mutation.type === 'attributes' && mutation.attributeName === 'data-agent-id') {
+                        continue;
+                    }
+                    if (this.isExtensionNode(mutation.target)) {
+                        continue;
+                    }
+                    if (mutation.type === 'childList') {
+                        const changedNodes = [...mutation.addedNodes, ...mutation.removedNodes];
+                        if (changedNodes.length > 0 && changedNodes.every(n => this.isExtensionNode(n))) {
+                            continue;
+                        }
+                    }
+                    relevantChange = true;
+                    break;
+                }
+
+                if (relevantChange) {
+                    clearTimeout(this._staleDebounceTimer);
+                    this._staleDebounceTimer = setTimeout(() => {
+                        this.markSnapshotStale('dom');
+                    }, 250);
+                }
+            });
+
+            this._domObserver.observe(document.body, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['disabled', 'hidden', 'aria-hidden', 'aria-expanded', 'aria-disabled', 'class', 'style']
+            });
+        }
     }
 
     checkOriginAndClearIfNeeded() {
@@ -575,7 +680,7 @@ class AgentSidebar {
         this.setStatus('scanning');
         this.addMessage('agent', "Scanning page structure...");
 
-        const snapshot = getCleanSnapshot();
+        const snapshot = this.takeFreshSnapshot();
         this.handleInput(query, snapshot);
     }
 
@@ -590,7 +695,7 @@ class AgentSidebar {
 
         this.setStatus('thinking');
 
-        const snapshot = snapshotDef || getCleanSnapshot();
+        const snapshot = snapshotDef || this.takeFreshSnapshot();
 
         try {
             chrome.runtime.sendMessage(
@@ -1101,6 +1206,8 @@ class AgentSidebar {
     showCurrentStep() {
         if (!this.currentRoadmap || this.currentStepIndex >= this.currentRoadmap.length) return;
 
+        this.ensureFreshSnapshotBeforeStep();
+
         const step = this.currentRoadmap[this.currentStepIndex];
         const stepNum = this.currentStepIndex + 1;
         const totalSteps = this.currentRoadmap.length;
@@ -1229,6 +1336,8 @@ class AgentSidebar {
 
     highlightCurrentTarget() {
         if (!this.currentRoadmap || this.currentStepIndex >= this.currentRoadmap.length) return;
+
+        this.ensureFreshSnapshotBeforeStep();
 
         const step = this.currentRoadmap[this.currentStepIndex];
         const result = this.resolveTargetElement(step);
@@ -2308,6 +2417,8 @@ class AgentSidebar {
 
         const action = actions[index];
 
+        this.ensureFreshSnapshotBeforeStep();
+
         // Check confidence threshold
         if (action.confidence < this.autoModeConfidenceThreshold) {
             this.addMessage('agent', `Skipping "${action.target}" - confidence too low. Manual action required.`);
@@ -3235,14 +3346,145 @@ class AgentSidebar {
 }
 
 // --- UTILS ---
-function getCleanSnapshot() {
-    const selectors = ['a', 'button', 'input', 'select', 'label', '[role="button"]'];
+function buildPageContextLine() {
+    const title = (document.title || '').trim().replace(/\s+/g, ' ').substring(0, 100);
+    const h1 = (document.querySelector('h1')?.innerText || '').trim().replace(/\s+/g, ' ').substring(0, 100);
+    const path = window.location?.pathname || '/';
+    const parts = [];
+    if (title) parts.push(`Title: "${title}"`);
+    if (h1 && h1 !== title) parts.push(`H1: "${h1}"`);
+    parts.push(`Path: ${path}`);
+    return parts.join(' | ');
+}
+
+function getSnapshotAccessibleName(el) {
+    if (!el) return '';
+
+    const clean = (val) => String(val || '').replace(/\s+/g, ' ').trim();
+
+    const ariaLabel = clean(el.getAttribute('aria-label'));
+    if (ariaLabel) return ariaLabel.substring(0, 80);
+
+    const labelledBy = clean(el.getAttribute('aria-labelledby'));
+    if (labelledBy) {
+        const labelText = labelledBy
+            .split(/\s+/)
+            .map(id => clean(document.getElementById(id)?.innerText || document.getElementById(id)?.textContent || ''))
+            .filter(Boolean)
+            .join(' ');
+        if (labelText) return labelText.substring(0, 80);
+    }
+
+    if (['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName)) {
+        if (el.labels && el.labels.length > 0) {
+            const labelText = Array.from(el.labels).map(l => clean(l.innerText || l.textContent)).filter(Boolean).join(' ');
+            if (labelText) return labelText.substring(0, 80);
+        }
+        if (el.id) {
+            const escId = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+                ? CSS.escape(el.id)
+                : el.id.replace(/["\\]/g, '\\$&');
+            const labelEl = document.querySelector(`label[for="${escId}"]`);
+            if (labelEl) {
+                const labelText = clean(labelEl.innerText || labelEl.textContent);
+                if (labelText) return labelText.substring(0, 80);
+            }
+        }
+        const parentLabel = el.closest('label');
+        if (parentLabel) {
+            const labelText = clean((parentLabel.innerText || parentLabel.textContent || '').replace(el.value || '', ''));
+            if (labelText) return labelText.substring(0, 80);
+        }
+    }
+
+    if (el.tagName !== 'SELECT') {
+        const inner = clean(el.innerText || el.textContent);
+        if (inner) return inner.substring(0, 80);
+    }
+
+    const placeholder = clean(el.getAttribute('placeholder'));
+    if (placeholder) return placeholder.substring(0, 80);
+
+    const alt = clean(el.getAttribute('alt') || el.querySelector('img[alt]')?.getAttribute('alt'));
+    if (alt) return alt.substring(0, 80);
+
+    const title = clean(el.getAttribute('title'));
+    if (title) return title.substring(0, 80);
+
+    if (el.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes((el.type || '').toLowerCase())) {
+        const btnVal = clean(el.value);
+        if (btnVal) return btnVal.substring(0, 80);
+    }
+
+    const nameAttr = clean(el.getAttribute('name'));
+    if (nameAttr) return nameAttr.substring(0, 80);
+
+    return '';
+}
+
+function getSnapshotElementState(el) {
+    const state = [];
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') state.push('disabled');
+    if (el.checked || el.getAttribute('aria-checked') === 'true') state.push('checked');
+    if (el.required || el.getAttribute('aria-required') === 'true') state.push('required');
+    if (el.readOnly) state.push('readonly');
+    const expanded = el.getAttribute('aria-expanded');
+    if (expanded === 'true' || expanded === 'false') {
+        state.push(expanded === 'true' ? 'expanded' : 'collapsed');
+    }
+    return state;
+}
+
+function getSnapshotElementGroup(el) {
+    const container = el.closest(
+        'form, nav, main, header, footer, aside, [role="dialog"], [role="navigation"], [role="main"], [role="form"], section[aria-label], section[aria-labelledby]'
+    );
+    if (!container) return '';
+    const tag = container.tagName.toLowerCase();
+    const role = container.getAttribute('role');
+    const base = role && ['dialog', 'navigation', 'main', 'form'].includes(role) ? role : tag;
+    const label = (container.getAttribute('aria-label') || container.id || container.getAttribute('name') || '').trim();
+    return label ? `${base}:${label.substring(0, 30)}` : base;
+}
+
+function getCleanSnapshot(maxElements = 80) {
+    const selectors = [
+        'a[href]',
+        'button',
+        'input:not([type="hidden"])',
+        'select',
+        'textarea',
+        '[role="button"]',
+        '[role="link"]',
+        '[role="menuitem"]',
+        '[role="tab"]',
+        '[role="checkbox"]',
+        '[role="radio"]',
+        '[role="switch"]'
+    ];
     const elements = document.querySelectorAll(selectors.join(','));
-    const tree = [];
+    const inViewportList = [];
+    const offViewportList = [];
+    const viewportHeight = window.innerHeight || document.documentElement?.clientHeight || 0;
+    const viewportWidth = window.innerWidth || document.documentElement?.clientWidth || 0;
 
     elements.forEach(el => {
+        if (el.closest('#agent-shadow-host')) return;
+
         const rect = el.getBoundingClientRect();
-        if (rect.width < 5 || rect.height < 5 || window.getComputedStyle(el).visibility === 'hidden') return;
+        const style = window.getComputedStyle(el);
+        if (
+            rect.width < 5 ||
+            rect.height < 5 ||
+            style.display === 'none' ||
+            style.visibility === 'hidden' ||
+            parseFloat(style.opacity) === 0
+        ) {
+            return;
+        }
+
+        const name = getSnapshotAccessibleName(el);
+        if (!name) return;
 
         let agentId = el.getAttribute('data-agent-id');
         if (!agentId) {
@@ -3250,19 +3492,44 @@ function getCleanSnapshot() {
             el.setAttribute('data-agent-id', agentId);
         }
 
-        let label = el.innerText || el.ariaLabel || el.placeholder || el.name || "";
-        label = label.trim().substring(0, 100);
+        const inViewport = (
+            rect.bottom > 0 &&
+            rect.right > 0 &&
+            rect.top < viewportHeight &&
+            rect.left < viewportWidth
+        );
 
-        if (label) {
-            tree.push({
-                id: agentId,
-                tag: el.tagName.toLowerCase(),
-                type: el.type || '',
-                text: label
-            });
+        const entry = {
+            id: agentId,
+            tag: el.tagName.toLowerCase(),
+            name,
+            inViewport
+        };
+
+        const role = el.getAttribute('role');
+        if (role) entry.role = role;
+
+        if (el.type && ['INPUT', 'BUTTON', 'SELECT'].includes(el.tagName)) {
+            entry.type = el.type;
+        }
+
+        const state = getSnapshotElementState(el);
+        if (state.length > 0) entry.state = state;
+
+        const group = getSnapshotElementGroup(el);
+        if (group) entry.group = group;
+
+        if (inViewport) {
+            inViewportList.push(entry);
+        } else {
+            offViewportList.push(entry);
         }
     });
-    return tree;
+
+    return {
+        context: buildPageContextLine(),
+        elements: [...inViewportList, ...offViewportList].slice(0, maxElements)
+    };
 }
 
 window.addEventListener('load', () => {
