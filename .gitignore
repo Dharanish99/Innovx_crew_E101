@@ -1,0 +1,22 @@
+# OS and Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local environment and secret configuration
+.env
+.env.*
+*.local.*
+*.secret.*
+secrets.json
+
+# Logs and build artifacts
+*.log
+coverage/
+dist/
+build/
+node_modules/

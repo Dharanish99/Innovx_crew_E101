@@ -360,14 +360,14 @@ Rules:
                 response = await callGroq({ type: "json_object" });
             } else {
                 console.error('Groq API Error Response:', errorBody);
-                throw new Error(`Groq API Error: ${response.status} - ${response.statusText || 'Request failed'} - ${errorBody.substring(0, 200)}`);
+                return classifyGroqHttpError(response.status, response.statusText, errorBody, model);
             }
         }
 
         if (!response.ok) {
             const errorBody = await response.text();
             console.error('Groq API Error Response:', errorBody);
-            throw new Error(`Groq API Error: ${response.status} - ${response.statusText || 'Request failed'} - ${errorBody.substring(0, 200)}`);
+            return classifyGroqHttpError(response.status, response.statusText, errorBody, model);
         }
 
         const data = await response.json();
@@ -376,7 +376,18 @@ Rules:
         // Sanitize Markdown if present
         content = content.replace(/```json/g, '').replace(/```/g, '').trim();
 
-        const rawPlan = JSON.parse(content);
+        let rawPlan;
+        try {
+            rawPlan = JSON.parse(content);
+        } catch (parseError) {
+            return {
+                error: true,
+                code: "INVALID_MODEL_JSON",
+                message: "The model returned malformed JSON. Try rephrasing your request or switching models in extension options.",
+                debug: parseError.message
+            };
+        }
+
         const plan = validatePlanResponse(rawPlan, snapshotElements);
         if (plan.error) {
             return plan;
@@ -398,10 +409,45 @@ Rules:
         console.error("Cortex Failure:", error);
         return {
             error: true,
-            message: "I encountered a cognitive error. Please try again.",
+            code: "NETWORK_OR_RUNTIME_ERROR",
+            message: "Unable to reach Groq API. Check your internet connection and extension settings, then try again.",
             debug: error.message
         };
     }
+}
+
+function classifyGroqHttpError(status, statusText, errorBody, model) {
+    const snippet = String(errorBody || '').substring(0, 200);
+    if (status === 401 || status === 403) {
+        return {
+            error: true,
+            code: "INVALID_API_KEY",
+            message: "Groq rejected your API key. Add or update your API key in the extension options.",
+            debug: `${status} ${statusText}: ${snippet}`
+        };
+    }
+    if (status === 429) {
+        return {
+            error: true,
+            code: "RATE_LIMITED",
+            message: "Groq rate limit reached. Wait a few seconds and try again.",
+            debug: `${status} ${statusText}: ${snippet}`
+        };
+    }
+    if (status === 404 || /model/i.test(snippet)) {
+        return {
+            error: true,
+            code: "MODEL_ERROR",
+            message: `Groq could not run model "${model}". Check the model name in extension options.`,
+            debug: `${status} ${statusText}: ${snippet}`
+        };
+    }
+    return {
+        error: true,
+        code: "PROVIDER_HTTP_ERROR",
+        message: `Groq API returned HTTP ${status}. Please try again.`,
+        debug: `${status} ${statusText}: ${snippet}`
+    };
 }
 
 function validatePlanResponse(rawPlan, domSnapshot) {

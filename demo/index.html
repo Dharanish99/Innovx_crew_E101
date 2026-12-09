@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Web Guide — Synthetic Demo Store</title>
+    <style>
+        :root {
+            --bg: #f8f6f4;
+            --card: #ffffff;
+            --ink: #242120;
+            --muted: #665f5b;
+            --brand: #4e342e;
+            --border: #dfd7d2;
+            --accent: #0f766e;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: var(--bg);
+            color: var(--ink);
+            line-height: 1.5;
+        }
+        header {
+            background: var(--brand);
+            color: #fff;
+            padding: 14px 24px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 12px;
+        }
+        header nav { display: flex; gap: 10px; }
+        header nav button {
+            background: rgba(255, 255, 255, 0.14);
+            color: #fff;
+            border: 1px solid rgba(255, 255, 255, 0.25);
+            border-radius: 6px;
+            padding: 6px 12px;
+            cursor: pointer;
+        }
+        header nav button.active {
+            background: #fff;
+            color: var(--brand);
+            font-weight: 600;
+        }
+        main {
+            max-width: 960px;
+            margin: 24px auto;
+            padding: 0 16px;
+            display: grid;
+            gap: 20px;
+        }
+        .card {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 18px;
+        }
+        h1, h2 { margin-top: 0; color: var(--brand); }
+        .row {
+            display: flex;
+            gap: 12px;
+            flex-wrap: wrap;
+            align-items: end;
+        }
+        .field { flex: 1; min-width: 190px; }
+        label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+        input, select, textarea {
+            width: 100%;
+            padding: 8px 10px;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            font: inherit;
+        }
+        button.primary {
+            background: var(--brand);
+            color: #fff;
+            border: none;
+            padding: 9px 16px;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+        button.secondary {
+            background: #efe8e4;
+            color: var(--ink);
+            border: 1px solid var(--border);
+            padding: 8px 14px;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+        .event-log {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 12px;
+            background: #f3efec;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 10px;
+            max-height: 120px;
+            overflow-y: auto;
+        }
+        .hidden { display: none; }
+        .grid-cards {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+            gap: 12px;
+            margin-top: 12px;
+        }
+        .item-card {
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 12px;
+            background: #fcfbfa;
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <div>
+            <strong>Synthetic Demo App</strong>
+            <span style="opacity:0.85; font-size:13px; margin-left:8px;">AI Web Guide Evaluation Page</span>
+        </div>
+        <nav aria-label="Primary navigation">
+            <button type="button" id="nav-catalog" class="active" data-view="catalog">Catalog</button>
+            <button type="button" id="nav-profile" data-view="profile">Profile Form</button>
+            <button type="button" id="nav-security" data-view="security">Safety Checks</button>
+            <a href="#help-section" style="color:#fff; padding:6px 10px; text-decoration:underline;">Support Link</a>
+        </nav>
+    </header>
+
+    <main>
+        <!-- View 1: Catalog & Filters (Auto type + select + dynamic DOM) -->
+        <section id="view-catalog" class="card">
+            <h1>Product Catalog</h1>
+            <p>Use this synthetic view to test Steps, Guide, and Auto modes (typing into search, changing a select filter, or switching views).</p>
+            <div class="row">
+                <div class="field">
+                    <label for="catalog-search">Search products</label>
+                    <input type="search" id="catalog-search" name="query" placeholder="Search laptops, headphones...">
+                </div>
+                <div class="field">
+                    <label for="catalog-category">Category</label>
+                    <select id="catalog-category" name="category">
+                        <option value="all">All Categories</option>
+                        <option value="laptops">Laptops</option>
+                        <option value="audio">Audio</option>
+                        <option value="accessories">Accessories</option>
+                    </select>
+                </div>
+                <button type="button" id="apply-filter-btn" class="primary">Apply Filter</button>
+            </div>
+
+            <div class="grid-cards" id="catalog-results">
+                <div class="item-card" data-category="laptops">
+                    <strong>ProBook 14</strong>
+                    <div>Synthetic laptop item</div>
+                    <button type="button" class="secondary view-details-btn" style="margin-top:8px;">Inspect ProBook 14</button>
+                </div>
+                <div class="item-card" data-category="audio">
+                    <strong>Studio Headphones</strong>
+                    <div>Synthetic audio item</div>
+                    <button type="button" class="secondary view-details-btn" style="margin-top:8px;">Inspect Headphones</button>
+                </div>
+                <div class="item-card" data-category="accessories">
+                    <strong>USB-C Dock</strong>
+                    <div>Synthetic accessory item</div>
+                    <button type="button" class="secondary view-details-btn" style="margin-top:8px;">Inspect Dock</button>
+                </div>
+            </div>
+        </section>
+
+        <!-- View 2: Multi-step / Profile Form (Dynamic DOM + Scoped Validation) -->
+        <section id="view-profile" class="card hidden">
+            <h2>Synthetic Profile Preferences</h2>
+            <p>All fields here use synthetic demo data. No real credentials are collected.</p>
+            <form id="profile-form">
+                <div class="row">
+                    <div class="field">
+                        <label for="display-name">Display Name</label>
+                        <input type="text" id="display-name" name="displayName" required placeholder="Alex Demo">
+                    </div>
+                    <div class="field">
+                        <label for="contact-email">Demo Email</label>
+                        <input type="email" id="contact-email" name="email" required placeholder="alex.demo@example.com">
+                    </div>
+                </div>
+                <div class="row" style="margin-top:12px;">
+                    <div class="field">
+                        <label for="region-select">Preferred Region</label>
+                        <select id="region-select" name="region">
+                            <option value="us">United States</option>
+                            <option value="ca">Canada</option>
+                            <option value="uk">United Kingdom</option>
+                        </select>
+                    </div>
+                    <button type="submit" id="save-profile-btn" class="primary">Save Preferences</button>
+                </div>
+            </form>
+        </section>
+
+        <!-- View 3: Safety, XSS, and Unrelated Form Tests -->
+        <section id="view-security" class="card hidden">
+            <h2>Safety &amp; Sanitization Test Area</h2>
+            <div class="row">
+                <div class="field">
+                    <label for="demo-password">Mock Password Field (Should Be Blocked)</label>
+                    <input type="password" id="demo-password" name="password" placeholder="Do not automate">
+                </div>
+                <div class="field">
+                    <label for="xss-label-test">&lt;img src=x onerror=window.__xss=1&gt;</label>
+                    <button type="button" id="xss-test-btn" class="secondary">&lt;img src=x onerror=window.__xss=2&gt; Safe Label</button>
+                </div>
+            </div>
+        </section>
+
+        <!-- Always-present unrelated form to verify validateForm does not hijack non-guided forms -->
+        <section class="card" id="help-section">
+            <h2>Unrelated Newsletter Form</h2>
+            <p>Submitting this form when the assistant is not actively guiding it should use normal browser validation/submission.</p>
+            <form id="newsletter-form">
+                <div class="row">
+                    <div class="field">
+                        <label for="newsletter-email">Newsletter Email (Optional test)</label>
+                        <input type="email" id="newsletter-email" name="newsletterEmail" placeholder="reader@example.com">
+                    </div>
+                    <button type="submit" id="newsletter-submit" class="secondary">Subscribe</button>
+                </div>
+            </form>
+        </section>
+
+        <!-- Live Event Output for Evaluators -->
+        <section class="card">
+            <h2>Live Interaction Log</h2>
+            <div id="event-log" class="event-log">Ready. Open AI Web Guide in the bottom-right corner to test commands.</div>
+        </section>
+    </main>
+
+    <script>
+        const logEl = document.getElementById('event-log');
+        function logEvent(msg) {
+            const time = new Date().toLocaleTimeString();
+            const line = document.createElement('div');
+            line.textContent = `[${time}] ${msg}`;
+            logEl.prepend(line);
+        }
+
+        const views = {
+            catalog: document.getElementById('view-catalog'),
+            profile: document.getElementById('view-profile'),
+            security: document.getElementById('view-security')
+        };
+
+        function switchView(viewName) {
+            Object.entries(views).forEach(([name, el]) => {
+                el.classList.toggle('hidden', name !== viewName);
+            });
+            document.querySelectorAll('header nav button').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.view === viewName);
+            });
+            history.pushState({ view: viewName }, '', `#${viewName}`);
+            logEvent(`Switched view to "${viewName}" (DOM + URL updated)`);
+        }
+
+        document.querySelectorAll('header nav button').forEach(btn => {
+            btn.addEventListener('click', () => switchView(btn.dataset.view));
+        });
+
+        window.addEventListener('hashchange', () => {
+            const hash = location.hash.replace('#', '');
+            if (views[hash]) switchView(hash);
+        });
+
+        const searchEl = document.getElementById('catalog-search');
+        const categoryEl = document.getElementById('catalog-category');
+        function renderCatalogFilter() {
+            const q = searchEl.value.toLowerCase().trim();
+            const cat = categoryEl.value;
+            document.querySelectorAll('#catalog-results .item-card').forEach(card => {
+                const matchCat = cat === 'all' || card.dataset.category === cat;
+                const matchText = !q || card.textContent.toLowerCase().includes(q);
+                card.classList.toggle('hidden', !(matchCat && matchText));
+            });
+        }
+
+        searchEl.addEventListener('input', () => {
+            logEvent(`catalog-search input="${searchEl.value}"`);
+            renderCatalogFilter();
+        });
+        searchEl.addEventListener('change', () => logEvent(`catalog-search change="${searchEl.value}"`));
+        categoryEl.addEventListener('change', () => {
+            logEvent(`catalog-category change="${categoryEl.value}"`);
+            renderCatalogFilter();
+        });
+        document.getElementById('apply-filter-btn').addEventListener('click', () => {
+            renderCatalogFilter();
+            logEvent('Clicked Apply Filter');
+        });
+        document.querySelectorAll('.view-details-btn').forEach(btn => {
+            btn.addEventListener('click', () => logEvent(`Clicked "${btn.textContent.trim()}"`));
+        });
+
+        document.getElementById('profile-form').addEventListener('submit', (e) => {
+            e.preventDefault();
+            logEvent(`Submitted profile form (name="${document.getElementById('display-name').value}")`);
+        });
+        document.getElementById('newsletter-form').addEventListener('submit', (e) => {
+            e.preventDefault();
+            logEvent(`Submitted unrelated newsletter form`);
+        });
+    </script>
+</body>
+</html>

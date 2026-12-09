@@ -76,7 +76,7 @@ class AgentSidebar {
         // 3. Inject Styles
         const linkElem = document.createElement('link');
         linkElem.setAttribute('rel', 'stylesheet');
-        linkElem.setAttribute('href', chrome.runtime.getURL('sidebar.css'));
+        linkElem.setAttribute('href', chrome.runtime.getURL('src/sidebar.css'));
         this.shadow.appendChild(linkElem);
 
         // 4. Build Structure
@@ -217,16 +217,16 @@ class AgentSidebar {
     }
 
     clearChatMessages() {
-        const chatBody = this.shadow?.querySelector('.chat-body');
-        if (chatBody) {
-            // Keep only the welcome message
+        const chatBodies = this.shadow?.querySelectorAll('.mode-chat') || [];
+        chatBodies.forEach(chatBody => {
             const messages = chatBody.querySelectorAll('.chat-bubble');
+            const welcomeCount = chatBody.id === 'chat-auto' ? 2 : 1;
             messages.forEach((msg, index) => {
-                if (index > 0) { // Keep first welcome message
+                if (index >= welcomeCount) {
                     msg.remove();
                 }
             });
-        }
+        });
         // Clear stepper if present
         const stepper = this.shadow?.querySelector('.stepper-container');
         if (stepper) stepper.remove();
@@ -252,7 +252,7 @@ class AgentSidebar {
                 <div class="header-left">
                     ${logoIcon}
                     <div class="header-info">
-                        <span class="agent-title">Agentic UX</span>
+                        <span class="agent-title">AI Web Guide</span>
                         <div class="mode-selector" style="display: flex; gap: 2px; margin-top: 2px;">
                             <button class="mode-btn active" id="mode-steps" data-mode="steps" style="padding: 2px 6px; font-size: 10px; border: none; border-radius: 3px; cursor: pointer; background: #4E342E; color: white;">Steps</button>
                             <button class="mode-btn" id="mode-instructions" data-mode="instructions" style="padding: 2px 6px; font-size: 10px; border: none; border-radius: 3px; cursor: pointer; background: transparent; color: #6D4C41;">Guide</button>
@@ -411,9 +411,7 @@ class AgentSidebar {
             // Esc: Close
             if (e.key === 'Escape') {
                 this.toggle(false);
-                // Remove highlights
-                const overlay = document.getElementById('agent-highlight-overlay');
-                if (overlay) overlay.remove();
+                this.clearHighlight();
             }
         });
     }
@@ -865,8 +863,8 @@ class AgentSidebar {
     handlePlanResponse(plan, { isReplan = false } = {}) {
         if (!plan) return;
         if (plan.error) {
-            if (plan.code === 'MISSING_API_KEY') {
-                this.showMissingApiKeyPrompt();
+            if (plan.code === 'MISSING_API_KEY' || plan.code === 'INVALID_API_KEY') {
+                this.showMissingApiKeyPrompt(plan.message);
                 return;
             }
             this.addMessage('agent', `Oops! ${plan.message || 'Something went wrong. Please try again.'}`);
@@ -922,14 +920,15 @@ class AgentSidebar {
         }
     }
 
-    showMissingApiKeyPrompt() {
+    showMissingApiKeyPrompt(customMessage = '') {
         const promptId = `missing-key-${this.instanceId}-${++this.buttonCounter}`;
         const btnId = `open-options-${this.instanceId}-${this.buttonCounter}`;
+        const displayMessage = customMessage || 'Add your API key in the extension options';
         const html = `
             <div class="plan-card" id="${promptId}" style="border-left: 2px solid #C9A24D;">
                 <div style="font-weight: 600; color: #4E342E; margin-bottom: 6px;">API Key Required</div>
                 <div style="font-size: 13px; color: #2E2E2E; margin-bottom: 10px;">
-                    Add your API key in the extension options
+                    ${this.escapeHtml(displayMessage)}
                 </div>
                 <button class="action-btn" id="${btnId}" style="background: #4E342E; color: white;">Open Extension Options</button>
             </div>
@@ -3911,6 +3910,16 @@ function getCleanSnapshot(maxElements = 80) {
     };
 }
 
-window.addEventListener('load', () => {
+function initAgentSidebar() {
+    if (document.getElementById('agent-shadow-host')) return;
+    if (!document.body) return;
     new AgentSidebar();
-});
+}
+
+if (document.readyState === 'loading') {
+    window.addEventListener('DOMContentLoaded', initAgentSidebar, { once: true });
+} else if (document.body) {
+    initAgentSidebar();
+} else {
+    window.addEventListener('load', initAgentSidebar, { once: true });
+}

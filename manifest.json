@@ -2,7 +2,7 @@
     "manifest_version": 3,
     "name": "AI Web Guide",
     "version": "1.0",
-    "description": "An Agentic UX assistant to help navigate websites.",
+    "description": "An Agentic UX assistant that scans interactive DOM elements and guides users step-by-step across web workflows.",
     "permissions": [
         "storage",
         "activeTab"
@@ -11,23 +11,23 @@
         "https://api.groq.com/*"
     ],
     "background": {
-        "service_worker": "background.js"
+        "service_worker": "src/background.js"
     },
-    "options_page": "options.html",
+    "options_page": "src/options.html",
     "content_scripts": [
         {
             "matches": [
                 "<all_urls>"
             ],
             "js": [
-                "content.js"
+                "src/content.js"
             ]
         }
     ],
     "web_accessible_resources": [
         {
             "resources": [
-                "sidebar.css"
+                "src/sidebar.css"
             ],
             "matches": [
                 "<all_urls>"
