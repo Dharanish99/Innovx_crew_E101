@@ -25,6 +25,7 @@ class AgentSidebar {
         this.messageQueue = [];
         // Mode tracking: 'steps', 'instructions', or 'auto'
         this.mode = 'steps';
+        this.currentGoal = '';
         this.instanceId = Math.random().toString(36).substring(2, 8);
         this.buttonCounter = 0;
 
@@ -92,6 +93,7 @@ class AgentSidebar {
             // Reset roadmap state
             this.currentRoadmap = null;
             this.currentStepIndex = 0;
+            this.currentGoal = '';
         }
 
         // Update stored origin
@@ -147,6 +149,12 @@ class AgentSidebar {
                     <div class="status-dot" id="status-dot" title="Status"></div>
                     <button class="close-btn" id="toggle-btn">${closeIcon}</button>
                 </div>
+            </div>
+
+            <!-- Auto Mode Controls -->
+            <div class="auto-controls" id="auto-controls" style="display: none;">
+                <button type="button" class="auto-ctrl-btn" id="auto-pause" disabled>⏸ Pause</button>
+                <button type="button" class="auto-ctrl-btn stop" id="auto-stop" disabled>⏹ Stop</button>
             </div>
 
             <!-- Mode-Specific Chat Streams -->
@@ -213,30 +221,6 @@ class AgentSidebar {
         const modeStepsBtn = this.shadow.getElementById('mode-steps');
         const modeInstructionsBtn = this.shadow.getElementById('mode-instructions');
         const modeAutoBtn = this.shadow.getElementById('mode-auto');
-        const autoControls = this.shadow.getElementById('auto-controls');
-
-        const updateModeUI = (activeMode) => {
-            const allBtns = [modeStepsBtn, modeInstructionsBtn, modeAutoBtn];
-            allBtns.forEach(btn => {
-                if (btn.dataset.mode === activeMode) {
-                    btn.style.background = '#4E342E';
-                    btn.style.color = 'white';
-                } else {
-                    btn.style.background = 'transparent';
-                    btn.style.color = '#2E2E2E';
-                }
-            });
-
-            // Show/hide auto controls
-            if (autoControls) {
-                autoControls.style.display = activeMode === 'auto' ? 'block' : 'none';
-            }
-
-            this.autoModeEnabled = (activeMode === 'auto');
-
-            // Switch to the correct mode-specific chat container
-            this.switchModeChat(activeMode);
-        };
 
         // Reset button handler
         this.shadow.getElementById('reset-chat-btn').addEventListener('click', (e) => {
@@ -246,21 +230,36 @@ class AgentSidebar {
 
         modeStepsBtn.addEventListener('click', (e) => {
             e.stopPropagation();
-            this.mode = 'steps';
-            updateModeUI('steps');
+            this.switchMode('steps');
         });
 
         modeInstructionsBtn.addEventListener('click', (e) => {
             e.stopPropagation();
-            this.mode = 'instructions';
-            updateModeUI('instructions');
+            this.switchMode('instructions');
         });
 
         modeAutoBtn.addEventListener('click', (e) => {
             e.stopPropagation();
-            this.mode = 'auto';
-            updateModeUI('auto');
+            this.switchMode('auto');
         });
+
+        const autoPauseBtn = this.shadow.getElementById('auto-pause');
+        if (autoPauseBtn) {
+            autoPauseBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                this.toggleAutoPause();
+            });
+        }
+
+        const autoStopBtn = this.shadow.getElementById('auto-stop');
+        if (autoStopBtn) {
+            autoStopBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (this.autoExecutor.isRunning) {
+                    this.stopAutoExecution();
+                }
+            });
+        }
 
         const input = this.shadow.getElementById('agent-input');
         input.addEventListener('keypress', (e) => { if (e.key === 'Enter') this.handleInput(); });
@@ -369,7 +368,7 @@ class AgentSidebar {
         if (missing.length > 0) {
             event.preventDefault();
             this.toggle(true);
-            this.addMessage('agent', `⚠️ Hold on! You missed required fields: <b>${missing.join(', ')}</b>.`);
+            this.addMessage('agent', `⚠️ Hold on! You missed required fields: <b>${missing.join(', ')}</b>.`, true);
 
             // Highlight them
             missing.forEach(name => {
@@ -385,6 +384,32 @@ class AgentSidebar {
     }
 
     // --- MODE CHAT MANAGEMENT ---
+
+    switchMode(mode) {
+        if (!['steps', 'instructions', 'auto'].includes(mode)) return;
+        this.mode = mode;
+
+        const modeBtns = [
+            this.shadow.getElementById('mode-steps'),
+            this.shadow.getElementById('mode-instructions'),
+            this.shadow.getElementById('mode-auto')
+        ].filter(Boolean);
+
+        modeBtns.forEach(btn => {
+            const isActive = btn.dataset.mode === mode;
+            btn.classList.toggle('active', isActive);
+            btn.style.background = isActive ? '#4E342E' : 'transparent';
+            btn.style.color = isActive ? 'white' : '#2E2E2E';
+        });
+
+        const autoControls = this.shadow.getElementById('auto-controls');
+        if (autoControls) {
+            autoControls.style.display = mode === 'auto' ? 'flex' : 'none';
+        }
+
+        this.autoModeEnabled = (mode === 'auto');
+        this.switchModeChat(mode);
+    }
 
     switchModeChat(mode) {
         // Hide all mode chats
@@ -428,6 +453,7 @@ class AgentSidebar {
         // Reset roadmap
         this.currentRoadmap = null;
         this.currentStepIndex = 0;
+        this.currentGoal = '';
     }
 
     getActiveModeChat() {
@@ -505,9 +531,11 @@ class AgentSidebar {
 
     showToast(message) {
         const toast = this.shadow.getElementById('agent-toast');
-        toast.innerHTML = `✅ ${message}`;
-        toast.classList.add('show');
-        setTimeout(() => toast.classList.remove('show'), 3000);
+        if (!toast) return;
+        toast.textContent = `✅ ${message}`;
+        toast.classList.add('visible');
+        clearTimeout(this._toastTimeout);
+        this._toastTimeout = setTimeout(() => toast.classList.remove('visible'), 3000);
     }
 
     // --- LOGIC ---
@@ -527,6 +555,7 @@ class AgentSidebar {
 
         if (!forceQuery) input.value = '';
         if (!forceQuery) this.addMessage('user', query); // Don't verify own auto-messages
+        this.currentGoal = query;
 
         this.setStatus('thinking');
 
@@ -631,7 +660,7 @@ class AgentSidebar {
 
                 // Offer to save progress for multi-step tasks
                 if (roadmap.length > 1) {
-                    this.showSaveProgressPrompt(plan.guidance_text || userQuery);
+                    this.showSaveProgressPrompt(this.currentGoal || plan.guidance_text || 'Saved navigation task');
                 }
             }
         } else if (!page_description) {
@@ -1588,7 +1617,7 @@ class AgentSidebar {
             }
 
             this.clearHighlight();
-            this.addMessage('agent', "🎉 <b>Awesome!</b> You've completed all the steps. Great job!");
+            this.addMessage('agent', "🎉 <b>Awesome!</b> You've completed all the steps. Great job!", true);
             this.showToast("All done!");
 
             // Clear stepper
@@ -1635,10 +1664,11 @@ class AgentSidebar {
                 this.toggle(true);
                 this.currentRoadmap = state.roadmap;
                 this.currentStepIndex = state.currentStep || 0;
+                this.currentGoal = state.goal || '';
 
                 if (this.currentStepIndex < this.currentRoadmap.length) {
-                    this.addMessage('agent', `🔄 <b>Welcome back!</b> Continuing from Step ${this.currentStepIndex + 1} of ${state.roadmap.length}.`);
-                    this.addMessage('agent', `🎯 Goal: <b>${state.goal}</b>`);
+                    this.addMessage('agent', `🔄 <b>Welcome back!</b> Continuing from Step ${this.currentStepIndex + 1} of ${state.roadmap.length}.`, true);
+                    this.addMessage('agent', `🎯 Goal: <b>${state.goal}</b>`, true);
                     this.renderStepper(state.roadmap, this.currentStepIndex);
                     this.showCurrentStep();
                 }
@@ -1650,7 +1680,7 @@ class AgentSidebar {
         if (this.currentRoadmap && this.currentStepIndex < this.currentRoadmap.length) {
             const step = this.currentRoadmap[this.currentStepIndex];
             const actionLabel = this.formatAction(step.action);
-            this.addMessage('agent', `Current step: <b>${actionLabel}</b> ${step.target_hint}`);
+            this.addMessage('agent', `Current step: <b>${actionLabel}</b> ${step.target_hint}`, true);
         } else {
             this.addMessage('agent', "No active task. Ask me something to get started.");
         }
@@ -3820,9 +3850,13 @@ class AgentSidebar {
 
     updateAutoControlsUI() {
         const pauseBtn = this.shadow.getElementById('auto-pause');
+        const stopBtn = this.shadow.getElementById('auto-stop');
         if (pauseBtn) {
             pauseBtn.textContent = this.autoExecutor.isPaused ? '▶ Resume' : '⏸ Pause';
             pauseBtn.disabled = !this.autoExecutor.isRunning;
+        }
+        if (stopBtn) {
+            stopBtn.disabled = !this.autoExecutor.isRunning;
         }
     }
 
