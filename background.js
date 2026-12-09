@@ -35,7 +35,7 @@ const PLAN_JSON_SCHEMA = {
                 items: {
                     type: "object",
                     additionalProperties: false,
-                    required: ["step_id", "action", "target_id", "target_hint", "reasoning"],
+                    required: ["step_id", "action", "target_id", "target_hint", "value", "reasoning"],
                     properties: {
                         step_id: { type: "integer" },
                         action: {
@@ -44,6 +44,7 @@ const PLAN_JSON_SCHEMA = {
                         },
                         target_id: { type: ["string", "null"] },
                         target_hint: { type: "string" },
+                        value: { type: ["string", "null"] },
                         reasoning: { type: "string" }
                     }
                 }
@@ -270,7 +271,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 });
 
 async function handleGoal(payload) {
-    const { userQuery, domSnapshot, isRecovery } = payload;
+    const { userQuery, domSnapshot, isRecovery, replanContext } = payload;
 
     const { apiKey, model } = await getGroqConfig();
     if (!apiKey) {
@@ -295,6 +296,7 @@ async function handleGoal(payload) {
       "action": "click" | "type" | "select" | "scroll" | "focus" | "navigate" | "info",
       "target_id": "<exact element id from snapshot, or null only for scroll/navigate/info>",
       "target_hint": "<clear human-readable description of the element>",
+      "value": "<text to type or option to select, or null if not applicable>",
       "reasoning": "<short reason for this step>"
     }
   ],
@@ -304,11 +306,25 @@ async function handleGoal(payload) {
 Rules:
 - Use only exact "id" values from the snapshot; never invent IDs.
 - Maximum 10 steps per roadmap, ordered sequentially.
+- For "type" or "select", provide "value" when the user specified input text or an option; otherwise set "value": null.
 - Set "clarification_needed": true and "roadmap": [] only if the request is ambiguous or cannot be mapped to this page.`;
+
+    const replanLines = [];
+    if (replanContext && typeof replanContext === 'object') {
+        replanLines.push(`Mode: Re-plan attempt ${replanContext.attempt || 1} — plan ONLY the remaining steps needed from the current DOM.`);
+        if (Array.isArray(replanContext.completedSteps) && replanContext.completedSteps.length > 0) {
+            replanLines.push(`Completed so far: ${replanContext.completedSteps.join(' -> ')}`);
+        }
+        if (replanContext.reason) {
+            replanLines.push(`Trigger: ${replanContext.reason}`);
+        }
+    } else {
+        replanLines.push(`Mode: ${isRecovery ? "Recovery (previous step failed)" : "Standard"}`);
+    }
 
     const userMessage = [
         `User Goal: "${userQuery || "What can I do here?"}"`,
-        `Mode: ${isRecovery ? "Recovery (previous step failed)" : "Standard"}`,
+        ...replanLines,
         pageContext ? `Page: ${pageContext}` : "",
         `Elements (${snapshotElements.length}): ${JSON.stringify(snapshotElements)}`
     ].filter(Boolean).join("\n");
@@ -473,12 +489,14 @@ function validatePlanResponse(rawPlan, domSnapshot) {
         }
 
         const reasoning = typeof step.reasoning === 'string' ? step.reasoning.trim() : '';
+        const stepValue = typeof step.value === 'string' ? step.value : null;
 
         validSteps.push({
             step_id: validSteps.length + 1,
             action,
             target_id: targetId,
             target_hint: targetHint,
+            value: stepValue,
             reasoning
         });
     }

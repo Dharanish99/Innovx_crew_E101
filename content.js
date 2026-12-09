@@ -39,6 +39,13 @@ class AgentSidebar {
         this._staleDebounceTimer = null;
         this._domObserver = null;
 
+        // --- RE-PLANNING STATE ---
+        this.replanCount = 0;
+        this.maxReplansPerGoal = 3;
+        this.completedStepHistory = [];
+        this.isReplanning = false;
+        this.planBaselineSignature = null;
+
         // --- AUTO MODE STATE ---
         this.autoModeEnabled = false;
         this.autoExecutor = {
@@ -199,6 +206,10 @@ class AgentSidebar {
             this.currentRoadmap = null;
             this.currentStepIndex = 0;
             this.currentGoal = '';
+            this.replanCount = 0;
+            this.completedStepHistory = [];
+            this.isReplanning = false;
+            this.planBaselineSignature = null;
         }
 
         // Update stored origin
@@ -575,6 +586,10 @@ class AgentSidebar {
         this.currentRoadmap = null;
         this.currentStepIndex = 0;
         this.currentGoal = '';
+        this.replanCount = 0;
+        this.completedStepHistory = [];
+        this.isReplanning = false;
+        this.planBaselineSignature = null;
     }
 
     getActiveModeChat() {
@@ -692,10 +707,14 @@ class AgentSidebar {
         if (!forceQuery) input.value = '';
         if (!forceQuery) this.addMessage('user', query); // Don't verify own auto-messages
         this.currentGoal = query;
+        this.replanCount = 0;
+        this.completedStepHistory = [];
+        this.isReplanning = false;
 
         this.setStatus('thinking');
 
         const snapshot = snapshotDef || this.takeFreshSnapshot();
+        this.capturePlanBaseline(snapshot);
 
         try {
             chrome.runtime.sendMessage(
@@ -726,7 +745,7 @@ class AgentSidebar {
                             `<div class="debug-log">${this.escapeHtml(JSON.stringify(response, null, 2))}</div>`, true);
                     }
 
-                    this.handlePlanResponse(response);
+                    this.handlePlanResponse(response, { isReplan: false });
                 }
             );
         } catch (e) {
@@ -740,7 +759,110 @@ class AgentSidebar {
         }
     }
 
-    handlePlanResponse(plan) {
+    capturePlanBaseline(snapshot) {
+        const elements = Array.isArray(snapshot?.elements) ? snapshot.elements : [];
+        this.planBaselineSignature = {
+            url: window.location.href,
+            ids: new Set(elements.map(e => e.id).filter(Boolean)),
+            names: new Set(elements.map(e => `${e.tag}:${e.name}`))
+        };
+    }
+
+    hasSignificantDomOrUrlChange(remainingSteps = []) {
+        if (this.planBaselineSignature && window.location.href !== this.planBaselineSignature.url) {
+            return { changed: true, reason: 'Page URL changed' };
+        }
+
+        // Check if any upcoming step's target_id vanished from the DOM
+        for (const step of remainingSteps) {
+            if (step && step.target_id) {
+                const escapedId = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+                    ? CSS.escape(String(step.target_id))
+                    : String(step.target_id).replace(/["\\]/g, '\\$&');
+                if (!document.querySelector(`[data-agent-id="${escapedId}"]`)) {
+                    return { changed: true, reason: 'Target element changed on page' };
+                }
+            }
+        }
+
+        if (this.snapshotStale && this.planBaselineSignature) {
+            const fresh = this.takeFreshSnapshot();
+            const freshNames = new Set((fresh.elements || []).map(e => `${e.tag}:${e.name}`));
+            const baseNames = this.planBaselineSignature.names;
+
+            let added = 0;
+            let removed = 0;
+            freshNames.forEach(k => { if (!baseNames.has(k)) added++; });
+            baseNames.forEach(k => { if (!freshNames.has(k)) removed++; });
+
+            const denom = Math.max(baseNames.size, freshNames.size, 1);
+            if ((added + removed) / denom >= 0.35 || added >= 4) {
+                return { changed: true, reason: 'Page content changed significantly' };
+            }
+        }
+
+        return { changed: false, reason: '' };
+    }
+
+    triggerReplan({ reason = 'Page updated', failed = false } = {}) {
+        if (this.isReplanning || !this.currentGoal) return false;
+
+        if (this.replanCount >= this.maxReplansPerGoal) {
+            this.addMessage(
+                'agent',
+                `⚠️ Reached the maximum of ${this.maxReplansPerGoal} re-plans for this goal. Please guide me with a follow-up request or finish remaining steps manually.`
+            );
+            return false;
+        }
+
+        this.isReplanning = true;
+        this.replanCount++;
+        this.clearHighlight();
+        this.addMessage(
+            'agent',
+            `🔄 ${reason} — re-planning remaining steps (${this.replanCount}/${this.maxReplansPerGoal})...`
+        );
+
+        const snapshot = this.takeFreshSnapshot();
+        this.capturePlanBaseline(snapshot);
+        this.setStatus('thinking');
+
+        try {
+            chrome.runtime.sendMessage(
+                {
+                    type: "ANALYZE_REQUEST",
+                    payload: {
+                        userQuery: this.currentGoal,
+                        domSnapshot: snapshot,
+                        isRecovery: failed,
+                        replanContext: {
+                            attempt: this.replanCount,
+                            completedSteps: this.completedStepHistory.slice(-10),
+                            reason
+                        }
+                    }
+                },
+                (response) => {
+                    this.isReplanning = false;
+                    this.setStatus('ready');
+
+                    if (chrome.runtime.lastError || !response) {
+                        this.addMessage('agent', '❌ Re-planning failed. Please continue manually or ask again.');
+                        return;
+                    }
+
+                    this.handlePlanResponse(response, { isReplan: true });
+                }
+            );
+            return true;
+        } catch (e) {
+            this.isReplanning = false;
+            this.setStatus('ready');
+            return false;
+        }
+    }
+
+    handlePlanResponse(plan, { isReplan = false } = {}) {
         if (!plan) return;
         if (plan.error) {
             if (plan.code === 'MISSING_API_KEY') {
@@ -756,15 +878,17 @@ class AgentSidebar {
         if (clarification_needed) {
             this.addMessage('agent', guidance_text);
         } else if (roadmap && roadmap.length > 0) {
-            // --- FEASIBILITY CHECK (Non-blocking advisory warnings) ---
-            const feasibility = this.runFeasibilityCheck();
+            if (!isReplan) {
+                // --- FEASIBILITY CHECK (Non-blocking advisory warnings) ---
+                const feasibility = this.runFeasibilityCheck();
 
-            if (feasibility.loginRequired) {
-                this.showLoginRequiredPrompt();
-            }
+                if (feasibility.loginRequired) {
+                    this.showLoginRequiredPrompt();
+                }
 
-            if (feasibility.permissionIssue) {
-                this.showPermissionIssuePrompt(feasibility.permissionType);
+                if (feasibility.permissionIssue) {
+                    this.showPermissionIssuePrompt(feasibility.permissionType);
+                }
             }
 
             // Proceed with plan
@@ -781,12 +905,15 @@ class AgentSidebar {
                 // Steps mode
                 this.currentRoadmap = roadmap;
                 this.currentStepIndex = 0;
-                this.addMessage('agent', `Got it! I've created a ${roadmap.length}-step plan for you.`);
+                const msg = isReplan
+                    ? `Updated plan: ${roadmap.length} remaining step${roadmap.length === 1 ? '' : 's'}.`
+                    : `Got it! I've created a ${roadmap.length}-step plan for you.`;
+                this.addMessage('agent', msg);
                 this.renderStepper(roadmap, 0);
                 this.showCurrentStep();
 
                 // Offer to save progress for multi-step tasks
-                if (roadmap.length > 1) {
+                if (roadmap.length > 1 && !isReplan) {
                     this.showSaveProgressPrompt(this.currentGoal || plan.guidance_text || 'Saved navigation task');
                 }
             }
@@ -1391,8 +1518,10 @@ class AgentSidebar {
                 return;
             }
 
-            // PHASE 9: FAILURE TRANSITION
-            // Instead of just entering discovery, we provide the full failure context
+            // PHASE 9: FAILURE TRANSITION (attempt bounded re-plan first if goal is active)
+            if (this.triggerReplan({ reason: `Could not locate "${step.target_hint}"`, failed: true })) {
+                return;
+            }
             this.transitionToFailureGuidance(step.target_hint, `I searched the page but couldn't find "${step.target_hint}".`);
         }
 
@@ -1703,9 +1832,20 @@ class AgentSidebar {
     }
 
     advanceStep() {
+        const finishedStep = this.currentRoadmap?.[this.currentStepIndex];
+        if (finishedStep) {
+            this.completedStepHistory.push(`${finishedStep.action}: ${finishedStep.target_hint}`);
+        }
+
         this.currentStepIndex++;
 
         if (this.currentStepIndex < this.currentRoadmap.length) {
+            const remainingSteps = this.currentRoadmap.slice(this.currentStepIndex);
+            const change = this.hasSignificantDomOrUrlChange(remainingSteps);
+            if (change.changed && this.triggerReplan({ reason: change.reason, failed: false })) {
+                return;
+            }
+
             this.renderStepper(this.currentRoadmap, this.currentStepIndex);
             this.showToast(`Step ${this.currentStepIndex} done! Moving to next...`);
             this.showCurrentStep();
@@ -2081,10 +2221,16 @@ class AgentSidebar {
         const success = await this.executeAutoAction(action);
 
         if (!success) {
-            // Human-in-Loop: provide alternative suggestions
-            this.provideFailureGuidance(targetDesc);
+            if (!this.isReplanning) {
+                const replanned = this.triggerReplan({ reason: `Step failed for "${targetDesc}"`, failed: true });
+                if (!replanned) {
+                    this.provideFailureGuidance(targetDesc);
+                }
+            }
             return;
         }
+
+        this.completedStepHistory.push(`${action.action}: ${targetDesc}`);
 
         // Wait for potential page change
         await this.delay(800);
@@ -2098,8 +2244,10 @@ class AgentSidebar {
         } else {
             // Strict verification check failed (Phase 2)
             this.addMessage('agent', 'The action didn’t complete as expected.');
-            // Offer manual guidance since automation failed verification
-            this.provideFailureGuidance(targetDesc);
+            const replanned = this.triggerReplan({ reason: `Action "${targetDesc}" did not update the page`, failed: true });
+            if (!replanned) {
+                this.provideFailureGuidance(targetDesc);
+            }
         }
     }
 
@@ -2231,8 +2379,10 @@ class AgentSidebar {
         }
 
         // Concise preview for Tier 2
+        const firstVal = safeActions[0]?.value;
+        const firstSuffix = firstVal ? ` with "${firstVal}"` : '';
         let previewText = safeActions.length === 1
-            ? `I'll ${safeActions[0].action} "${safeActions[0].target}".`
+            ? `I'll ${safeActions[0].action} "${safeActions[0].target}"${firstSuffix}.`
             : `I'll perform ${safeActions.length} actions.`;
 
         const html = `
@@ -2268,23 +2418,49 @@ class AgentSidebar {
     }
 
     async executeTier2Actions() {
-        const actions = this.autoExecutor.pendingActions;
+        const actions = [...this.autoExecutor.pendingActions];
+        this.autoExecutor.pendingActions = [];
+        this.autoExecutor.isRunning = true;
+        this.updateAutoControlsUI();
 
         for (let i = 0; i < actions.length; i++) {
+            if (!this.autoExecutor.isRunning) break;
             const action = actions[i];
             const success = await this.executeAutoAction(action);
 
             if (!success) {
                 this.addMessage('agent', `Could not complete: ${action.target}.`);
-                break;
+                this.autoExecutor.isRunning = false;
+                this.autoExecutor.consentGiven = false;
+                this.updateAutoControlsUI();
+                if (!this.isReplanning) {
+                    this.triggerReplan({ reason: `Could not complete "${action.target}"`, failed: true });
+                }
+                return;
             }
 
+            this.autoExecutor.executedActions.push(action);
+            this.completedStepHistory.push(`${action.action}: ${action.target}`);
             await this.delay(500);
+
+            if (i + 1 < actions.length) {
+                const remainingSteps = actions.slice(i + 1).map(a => a.originalStep);
+                const change = this.hasSignificantDomOrUrlChange(remainingSteps);
+                if (change.changed) {
+                    this.autoExecutor.isRunning = false;
+                    this.autoExecutor.consentGiven = false;
+                    this.updateAutoControlsUI();
+                    this.triggerReplan({ reason: change.reason, failed: false });
+                    return;
+                }
+            }
         }
 
         this.addMessage('agent', 'Done.');
-        this.autoExecutor.pendingActions = [];
+        this.autoExecutor.isRunning = false;
+        this.autoExecutor.executedActions = [];
         this.autoExecutor.consentGiven = false;
+        this.updateAutoControlsUI();
     }
 
     handleTier3Blocked(actions) {
@@ -2331,6 +2507,7 @@ class AgentSidebar {
                 originalStep: step,
                 action: action,
                 target: target,
+                value: typeof step.value === 'string' ? step.value : null,
                 description: step.description || step.reason || '',
                 safe: safety.safe,
                 blocked: safety.blocked,
@@ -2432,9 +2609,15 @@ class AgentSidebar {
 
         if (success) {
             this.autoExecutor.executedActions.push(action);
+            this.completedStepHistory.push(`${action.action}: ${action.target}`);
             this.addMessage('agent', `Completed: ${this.formatActionName(action.action)} "${action.target}"`);
         } else {
             this.addMessage('agent', `Could not complete: ${action.target}. You may need to do this manually.`);
+            if (!this.autoExecutor.isPaused && !this.isReplanning) {
+                this.stopAutoExecution();
+                this.triggerReplan({ reason: `Could not complete "${action.target}"`, failed: true });
+                return;
+            }
         }
 
         this.autoExecutor.currentActionIndex++;
@@ -2442,11 +2625,207 @@ class AgentSidebar {
         // Wait between actions
         await this.delay(500);
 
+        if (this.autoExecutor.currentActionIndex < actions.length) {
+            const remainingSteps = actions.slice(this.autoExecutor.currentActionIndex).map(a => a.originalStep);
+            const change = this.hasSignificantDomOrUrlChange(remainingSteps);
+            if (change.changed) {
+                this.stopAutoExecution();
+                this.triggerReplan({ reason: change.reason, failed: false });
+                return;
+            }
+        }
+
         if (this.autoExecutor.stepByStep) {
             this.showStepByStepContinue();
         } else {
             await this.executeNextAction();
         }
+    }
+
+    isSafeAutoTargetElement(element, actionType = '', targetHint = '') {
+        if (!element || this.isExtensionNode(element)) {
+            return { safe: false, reason: 'Invalid target element' };
+        }
+
+        const elType = (element.type || '').toLowerCase();
+        if (elType === 'password') {
+            return { safe: false, reason: 'Password fields are never automated' };
+        }
+        if (elType === 'hidden') {
+            return { safe: false, reason: 'Hidden fields are not automated' };
+        }
+        if (elType === 'submit') {
+            return { safe: false, reason: 'Form submission is never automated' };
+        }
+
+        const fieldMeta = [
+            element.getAttribute?.('name') || '',
+            element.id || '',
+            element.getAttribute?.('placeholder') || '',
+            element.getAttribute?.('aria-label') || '',
+            element.getAttribute?.('autocomplete') || '',
+            targetHint || ''
+        ].join(' ').toLowerCase();
+
+        const extraSensitive = [...this.autoModeSensitiveFields, 'cc-number', 'cc-csc', 'one-time-code'];
+        for (const sensitive of extraSensitive) {
+            if (fieldMeta.includes(sensitive)) {
+                return { safe: false, reason: `Cannot interact with ${sensitive} fields` };
+            }
+        }
+
+        const actionSafety = this.checkActionSafety((actionType || '').toLowerCase(), targetHint || fieldMeta);
+        if (!actionSafety.safe || actionSafety.blocked) {
+            return { safe: false, reason: actionSafety.reason || 'Blocked by safety policy' };
+        }
+
+        return { safe: true };
+    }
+
+    resolveAutoActionTarget(action) {
+        const target = action.target || '';
+        const step = action.originalStep;
+
+        // 1. Resolve by exact step.target_id first
+        if (step && step.target_id) {
+            const escapedId = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+                ? CSS.escape(String(step.target_id))
+                : String(step.target_id).replace(/["\\]/g, '\\$&');
+            const exactEl = document.querySelector(`[data-agent-id="${escapedId}"]`);
+            if (exactEl && this.isElementVisible(exactEl) && !this.isExtensionNode(exactEl)) {
+                const safety = this.isSafeAutoTargetElement(exactEl, action.action, target);
+                if (!safety.safe) {
+                    return {
+                        element: null,
+                        score: 0,
+                        blocked: true,
+                        blockReason: safety.reason,
+                        evidence: 'Blocked by safety check',
+                        candidates: []
+                    };
+                }
+                return {
+                    element: exactEl,
+                    score: 1.0,
+                    blocked: false,
+                    evidence: 'Exact target_id match',
+                    candidates: []
+                };
+            }
+        }
+
+        // 2. Fall back to description search across buttons, links, inputs, textareas, and selects
+        const findings = this.findElementByDescription(target);
+        if (findings.element) {
+            const safety = this.isSafeAutoTargetElement(findings.element, action.action, target);
+            if (!safety.safe) {
+                return {
+                    element: null,
+                    score: 0,
+                    blocked: true,
+                    blockReason: safety.reason,
+                    evidence: 'Blocked by safety check',
+                    candidates: []
+                };
+            }
+        }
+        return findings;
+    }
+
+    setElementValueWithEvents(element, rawValue) {
+        if (!element || rawValue === null || rawValue === undefined) return false;
+        if ((element.type || '').toLowerCase() === 'password') return false;
+
+        const value = String(rawValue);
+        const tag = element.tagName;
+
+        if (tag === 'SELECT') {
+            const lowerTarget = value.toLowerCase().trim();
+            const matchedOption = Array.from(element.options || []).find(opt =>
+                (opt.value || '').toLowerCase().trim() === lowerTarget ||
+                (opt.text || '').toLowerCase().trim() === lowerTarget ||
+                (opt.text || '').toLowerCase().includes(lowerTarget)
+            );
+            if (!matchedOption) return false;
+
+            const selectProto = typeof HTMLSelectElement !== 'undefined' ? HTMLSelectElement.prototype : null;
+            const nativeSetter = selectProto && Object.getOwnPropertyDescriptor(selectProto, 'value')?.set;
+            if (nativeSetter) {
+                nativeSetter.call(element, matchedOption.value);
+            } else {
+                element.value = matchedOption.value;
+            }
+            element.dispatchEvent(new Event('input', { bubbles: true }));
+            element.dispatchEvent(new Event('change', { bubbles: true }));
+            return true;
+        }
+
+        if (tag === 'INPUT' || tag === 'TEXTAREA') {
+            const proto = tag === 'TEXTAREA'
+                ? (typeof HTMLTextAreaElement !== 'undefined' ? HTMLTextAreaElement.prototype : null)
+                : (typeof HTMLInputElement !== 'undefined' ? HTMLInputElement.prototype : null);
+            const nativeSetter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+
+            if (typeof element.focus === 'function') {
+                element.focus();
+            }
+            if (nativeSetter) {
+                nativeSetter.call(element, value);
+            } else {
+                element.value = value;
+            }
+            element.dispatchEvent(new Event('input', { bubbles: true }));
+            element.dispatchEvent(new Event('change', { bubbles: true }));
+            return true;
+        }
+
+        return false;
+    }
+
+    performAutoElementAction(element, action) {
+        const actionType = (typeof action === 'string' ? action : action?.action || '').toLowerCase();
+        const targetHint = typeof action === 'string' ? '' : (action?.target || '');
+        const safety = this.isSafeAutoTargetElement(element, actionType, targetHint);
+        if (!safety.safe) {
+            return { executed: false, blocked: true, reason: safety.reason };
+        }
+
+        const actionValue = typeof action === 'string'
+            ? null
+            : (action?.value ?? action?.originalStep?.value ?? null);
+
+        if (['type', 'fill', 'enter', 'input'].some(k => actionType.includes(k))) {
+            if (actionValue === null || actionValue === undefined || actionValue === '') {
+                return { executed: false, blocked: false, reason: 'No input value provided' };
+            }
+            const ok = this.setElementValueWithEvents(element, actionValue);
+            return { executed: ok, blocked: false };
+        }
+
+        if (actionType.includes('select')) {
+            if (element.tagName === 'SELECT') {
+                if (actionValue === null || actionValue === undefined || actionValue === '') {
+                    return { executed: false, blocked: false, reason: 'No option value provided' };
+                }
+                const ok = this.setElementValueWithEvents(element, actionValue);
+                return { executed: ok, blocked: false };
+            }
+            element.click();
+            return { executed: true, blocked: false };
+        }
+
+        if (actionType.includes('scroll')) {
+            element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            return { executed: true, blocked: false };
+        }
+
+        if (actionType.includes('focus')) {
+            element.focus();
+            return { executed: true, blocked: false };
+        }
+
+        element.click();
+        return { executed: true, blocked: false };
     }
 
     async executeAutoAction(action) {
@@ -2471,12 +2850,19 @@ class AgentSidebar {
                 return false;
             }
 
-            // Find the target element with evidence
-            const findings = this.findElementByDescription(target);
+            // Resolve via target_id first, then description search
+            const findings = this.resolveAutoActionTarget(action);
+            if (findings.blocked) {
+                this.addMessage('agent', `
+                    <div style="background: linear-gradient(135deg, #fef2f2, #fee2e2); border-left: 3px solid #ef4444; padding: 12px; border-radius: 8px;">
+                        <div style="font-weight: 700; color: #dc2626; margin-bottom: 6px;">🔐 Protected Action</div>
+                        <div style="font-size: 13px; color: #7f1d1d;">${this.escapeHtml(findings.blockReason || 'Blocked by safety policy')}</div>
+                    </div>
+                `, true);
+                return false;
+            }
 
-            // EXECUTION GATE (Phase 2)
-            // Require: Element exists + Confidence >= 0.7 + Evidence
-            // Require: Element exists + Confidence >= 0.7 + Evidence
+            // EXECUTION GATE
             if (!findings.element || findings.score < 0.7 || !findings.evidence) {
 
                 // PHASE 7: CONTEXT MISMATCH CHECK (Fatal Error)
@@ -2497,20 +2883,17 @@ class AgentSidebar {
                 }
 
                 // PHASE 3: AMBIGUITY CHECK (Smart Clarification)
-                // If score is decent (0.4-0.7) and we have candidates, ask for clarification
                 if (findings.score >= 0.4 && findings.candidates && findings.candidates.length > 1) {
                     console.log(`[Auto Ambiguity] Score ${findings.score.toFixed(2)}, asking clarification`);
                     this.askForClarification(target, findings.candidates, action);
-                    // Stop current execution flow, will resume after user choice
                     this.autoExecutor.isPaused = true;
                     return false;
                 }
 
-                // PHASE 9: FAILURE TRANSITION
-                // Instead of silent warning, provide actionable guidance
                 console.warn(`[Auto Gate] Blocked action: Score ${findings.score.toFixed(2)} based on "${findings.evidence}"`);
-
-                this.transitionToFailureGuidance(target, `I couldn't find "${target}" confidently enough (Score: ${(findings.score * 100).toFixed(0)}%).`);
+                if (!this.triggerReplan({ reason: `Could not locate "${target}"`, failed: true })) {
+                    this.transitionToFailureGuidance(target, `I couldn't find "${target}" confidently enough (Score: ${(findings.score * 100).toFixed(0)}%).`);
+                }
                 return false;
             }
 
@@ -2520,21 +2903,15 @@ class AgentSidebar {
             // Highlight element during action
             this.highlightAutoElement(element, '#C9A24D');
 
-            // Execute based on action type
-            if (actionType.includes('click') || actionType.includes('navigate') || actionType.includes('open')) {
-                element.click();
-            } else if (actionType.includes('scroll')) {
-                element.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            } else if (actionType.includes('focus')) {
-                element.focus();
-            } else if (actionType.includes('expand') || actionType.includes('toggle')) {
-                element.click();
-            } else {
-                element.click();
-            }
-
-            // Remove highlight after action
+            const outcome = this.performAutoElementAction(element, action);
             setTimeout(() => this.clearHighlight(), 800);
+
+            if (!outcome.executed) {
+                if (outcome.reason) {
+                    this.addMessage('agent', `${outcome.reason}. Please complete "${target}" manually.`);
+                }
+                return false;
+            }
 
             return true;
         } catch (error) {
@@ -2603,8 +2980,8 @@ class AgentSidebar {
                         // We need to unpause
                         this.autoExecutor.isPaused = false;
 
-                        // Execute directly
-                        await this.executeAutoActionWithElement(cand.element, originalAction.action);
+                        // Execute directly via shared safe executor
+                        await this.executeAutoActionWithElement(cand.element, originalAction);
 
                         // Resume the loop
                         this.executeNextAction();
@@ -2624,23 +3001,12 @@ class AgentSidebar {
         }, 100);
     }
 
-    async executeAutoActionWithElement(element, actionType) {
-        actionType = actionType.toLowerCase();
+    async executeAutoActionWithElement(element, actionOrType) {
         try {
             this.highlightAutoElement(element, '#C9A24D');
-            if (actionType.includes('click') || actionType.includes('navigate') || actionType.includes('open')) {
-                element.click();
-            } else if (actionType.includes('scroll')) {
-                element.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            } else if (actionType.includes('focus')) {
-                element.focus();
-            } else if (actionType.includes('expand') || actionType.includes('toggle')) {
-                element.click();
-            } else {
-                element.click();
-            }
+            const outcome = this.performAutoElementAction(element, actionOrType);
             setTimeout(() => this.clearHighlight(), 800);
-            return true;
+            return outcome.executed;
         } catch (e) {
             console.error(e);
             return false;
@@ -2651,7 +3017,7 @@ class AgentSidebar {
         if (!description) return { element: null, score: 0, evidence: '', candidates: [] };
 
         // Extract keywords
-        const fillerWords = ['the', 'a', 'an', 'to', 'on', 'click', 'open', 'go', 'navigate', 'button', 'link', 'menu', 'my', 'your', 'show', 'view'];
+        const fillerWords = ['the', 'a', 'an', 'to', 'on', 'click', 'open', 'go', 'navigate', 'button', 'link', 'menu', 'my', 'your', 'show', 'view', 'type', 'fill', 'enter', 'select', 'field', 'input'];
         const keywords = description.toLowerCase()
             .replace(/[^a-z0-9\s]/g, '')
             .split(/\s+/)
@@ -2670,16 +3036,24 @@ class AgentSidebar {
         let candidates = [];
         let bestScore = 0;
 
-        const allClickables = document.querySelectorAll('a, button, [role="button"], [onclick], [class*="btn"], [class*="nav"], [class*="menu"], [class*="cart"], [class*="link"]');
+        const allInteractive = document.querySelectorAll(
+            'a, button, input:not([type="hidden"]):not([type="password"]), textarea, select, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [onclick], [class*="btn"], [class*="nav"], [class*="menu"], [class*="cart"], [class*="link"]'
+        );
 
-        for (const el of allClickables) {
+        for (const el of allInteractive) {
+            if (this.isExtensionNode(el)) continue;
+            if ((el.type || '').toLowerCase() === 'password') continue;
+
             const style = window.getComputedStyle(el);
             if (style.display === 'none' || style.visibility === 'hidden') continue;
 
+            const accessibleName = getSnapshotAccessibleName(el).toLowerCase();
             const text = (el.innerText || '').toLowerCase();
             const ariaLabel = (el.getAttribute('aria-label') || '').toLowerCase();
+            const placeholder = (el.getAttribute('placeholder') || '').toLowerCase();
+            const nameAttr = (el.getAttribute('name') || '').toLowerCase();
             const title = (el.getAttribute('title') || '').toLowerCase();
-            const className = (el.className || '').toLowerCase();
+            const className = typeof el.className === 'string' ? el.className.toLowerCase() : '';
             const id = (el.id || '').toLowerCase();
             const href = (el.getAttribute('href') || '').toLowerCase();
 
@@ -2687,24 +3061,29 @@ class AgentSidebar {
             let matchedSources = [];
 
             for (const keyword of keywords) {
-                if (text.includes(keyword)) { score += 10; matchedSources.push('text'); }
+                if (accessibleName.includes(keyword)) { score += 10; matchedSources.push('name'); }
+                else if (text.includes(keyword)) { score += 10; matchedSources.push('text'); }
                 if (ariaLabel.includes(keyword)) { score += 8; matchedSources.push('aria-label'); }
+                if (placeholder.includes(keyword)) { score += 8; matchedSources.push('placeholder'); }
                 if (title.includes(keyword)) { score += 6; matchedSources.push('title'); }
                 if (href.includes(keyword)) { score += 5; matchedSources.push('href'); }
+                if (nameAttr.includes(keyword)) { score += 5; matchedSources.push('name-attr'); }
                 if (id.includes(keyword)) { score += 4; matchedSources.push('id'); }
                 if (className.includes(keyword)) { score += 2; matchedSources.push('class'); }
             }
 
-            if (text.trim() === description.toLowerCase().trim()) {
+            const descLower = description.toLowerCase().trim();
+            if ((accessibleName && accessibleName === descLower) || (text.trim() === descLower)) {
                 score += 20;
                 matchedSources.push('exact_text');
             }
-            if (text.length < 20 && text.length > 0) score += 2;
+            if (accessibleName.length > 0 && accessibleName.length < 20) score += 2;
 
             // Boost if matches learned signature
             if (learnedSignature) {
                 const tagMatch = el.tagName.toLowerCase() === learnedSignature.tag;
-                const textMatch = (text.includes(learnedSignature.text.toLowerCase()) || learnedSignature.text.toLowerCase().includes(text));
+                const sigLower = learnedSignature.text.toLowerCase();
+                const textMatch = sigLower && (accessibleName.includes(sigLower) || sigLower.includes(accessibleName));
 
                 if (tagMatch && textMatch) {
                     score += 50;
@@ -2717,7 +3096,7 @@ class AgentSidebar {
                     element: el,
                     score: score,
                     evidence: `Matches keywords in: ${[...new Set(matchedSources)].join(', ')}`,
-                    text: (el.innerText || ariaLabel || title || 'Element').trim().substring(0, 30)
+                    text: (getSnapshotAccessibleName(el) || ariaLabel || placeholder || title || 'Element').trim().substring(0, 30)
                 });
             }
         }
