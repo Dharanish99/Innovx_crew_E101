@@ -1,6 +1,9 @@
 // --- CONFIGURATION ---
 const DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant";
 const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
+const ALLOWED_ACTIONS = new Set(["click", "type", "select", "scroll", "focus", "navigate", "info"]);
+const ACTIONS_ALLOWING_NULL_TARGET = new Set(["scroll", "navigate", "info"]);
+const MAX_ROADMAP_STEPS = 10;
 
 async function getGroqConfig() {
     if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
@@ -235,7 +238,7 @@ You are a helpful browser assistant that guides users step-by-step to complete t
   "roadmap": [
     {
       "step_id": 1,
-      "action": "click" | "type" | "scroll" | "wait",
+      "action": "click" | "type" | "select" | "scroll" | "focus" | "navigate" | "info",
       "target_id": "THE EXACT 'id' VALUE FROM THE SNAPSHOT",
       "target_hint": "Human-readable description (e.g., 'the First Name input field')",
       "reasoning": "Brief explanation of why this step is needed"
@@ -318,13 +321,17 @@ ${JSON.stringify(domSnapshot).substring(0, 10000)}
         // Sanitize Markdown if present
         content = content.replace(/```json/g, '').replace(/```/g, '').trim();
 
-        const plan = JSON.parse(content);
+        const rawPlan = JSON.parse(content);
+        const plan = validatePlanResponse(rawPlan, domSnapshot);
+        if (plan.error) {
+            return plan;
+        }
 
-        // --- 4. Save State (via Robust Storage) ---
+        // --- 4. Save State (via Session Storage) ---
         const newState = {
-            isActive: !plan.clarification_needed,
+            isActive: !plan.clarification_needed && plan.roadmap.length > 0,
             goal: userQuery,
-            roadmap: plan.roadmap || [],
+            roadmap: plan.roadmap,
             currentStep: 0,
             lastUpdated: Date.now()
         };
@@ -340,6 +347,118 @@ ${JSON.stringify(domSnapshot).substring(0, 10000)}
             debug: error.message
         };
     }
+}
+
+function validatePlanResponse(rawPlan, domSnapshot) {
+    if (!rawPlan || typeof rawPlan !== 'object' || Array.isArray(rawPlan)) {
+        return {
+            error: true,
+            message: "Model returned an invalid response structure. Please try again."
+        };
+    }
+
+    const validSnapshotIds = new Set(
+        Array.isArray(domSnapshot)
+            ? domSnapshot
+                .map(el => (el && typeof el.id === 'string' ? el.id.trim() : ''))
+                .filter(Boolean)
+            : []
+    );
+
+    const clarificationNeeded = Boolean(rawPlan.clarification_needed);
+    const guidanceText = typeof rawPlan.guidance_text === 'string' ? rawPlan.guidance_text.trim() : '';
+
+    if (!Array.isArray(rawPlan.roadmap) && !clarificationNeeded && !guidanceText) {
+        return {
+            error: true,
+            message: "Model response was missing required plan fields. Please try again."
+        };
+    }
+
+    const sanitizeStringList = (list) => Array.isArray(list)
+        ? list.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim())
+        : [];
+
+    let pageDescription = null;
+    if (rawPlan.page_description && typeof rawPlan.page_description === 'object' && !Array.isArray(rawPlan.page_description)) {
+        pageDescription = {
+            overview: typeof rawPlan.page_description.overview === 'string' ? rawPlan.page_description.overview.trim() : '',
+            main_sections: sanitizeStringList(rawPlan.page_description.main_sections),
+            interactive_elements: sanitizeStringList(rawPlan.page_description.interactive_elements),
+            forms_available: sanitizeStringList(rawPlan.page_description.forms_available)
+        };
+    }
+
+    const rawRoadmap = Array.isArray(rawPlan.roadmap) ? rawPlan.roadmap : [];
+    const warnings = [];
+    const validSteps = [];
+
+    for (let i = 0; i < rawRoadmap.length; i++) {
+        if (validSteps.length >= MAX_ROADMAP_STEPS) {
+            warnings.push(`Truncated roadmap to maximum ${MAX_ROADMAP_STEPS} steps.`);
+            break;
+        }
+
+        const step = rawRoadmap[i];
+        if (!step || typeof step !== 'object' || Array.isArray(step)) {
+            warnings.push(`Dropped step ${i + 1}: step must be an object.`);
+            continue;
+        }
+
+        const action = typeof step.action === 'string' ? step.action.trim().toLowerCase() : '';
+        if (!ALLOWED_ACTIONS.has(action)) {
+            warnings.push(`Dropped step ${i + 1}: unsupported action "${String(step.action || '')}".`);
+            continue;
+        }
+
+        const targetHint = typeof step.target_hint === 'string' ? step.target_hint.trim() : '';
+        if (!targetHint) {
+            warnings.push(`Dropped step ${i + 1}: missing target_hint.`);
+            continue;
+        }
+
+        const rawTargetId = step.target_id;
+        let targetId = null;
+        if (rawTargetId === null || rawTargetId === undefined || rawTargetId === '') {
+            if (!ACTIONS_ALLOWING_NULL_TARGET.has(action)) {
+                warnings.push(`Dropped step ${i + 1}: missing target_id for "${action}" action.`);
+                continue;
+            }
+        } else if (typeof rawTargetId === 'string' && validSnapshotIds.has(rawTargetId.trim())) {
+            targetId = rawTargetId.trim();
+        } else {
+            warnings.push(`Dropped step ${i + 1}: target_id "${String(rawTargetId)}" not found in DOM snapshot.`);
+            continue;
+        }
+
+        const reasoning = typeof step.reasoning === 'string' ? step.reasoning.trim() : '';
+
+        validSteps.push({
+            step_id: validSteps.length + 1,
+            action,
+            target_id: targetId,
+            target_hint: targetHint,
+            reasoning
+        });
+    }
+
+    if (warnings.length > 0) {
+        console.warn("Plan validation warnings:", warnings);
+    }
+
+    const allStepsInvalid = rawRoadmap.length > 0 && validSteps.length === 0;
+    const effectiveClarification = clarificationNeeded || allStepsInvalid;
+    const effectiveGuidance = allStepsInvalid
+        ? (guidanceText || "I couldn't match the suggested steps to elements on this page. Please try a more specific request.")
+        : guidanceText;
+
+    return {
+        roadmap: validSteps,
+        guidance_text: effectiveGuidance,
+        page_description: pageDescription,
+        clarification_needed: effectiveClarification,
+        ...(warnings.length > 0 ? { validationWarnings: warnings } : {})
+    };
 }
 
 async function updateStep(index) {

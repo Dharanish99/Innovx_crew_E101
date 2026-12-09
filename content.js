@@ -359,21 +359,37 @@ class AgentSidebar {
     }
 
     validateForm(form, event) {
+        if (!form || typeof form.querySelectorAll !== 'function') return;
+        if (!this.currentRoadmap || this.currentStepIndex >= this.currentRoadmap.length) return;
+
+        const currentStep = this.currentRoadmap[this.currentStepIndex];
+        const resolved = this.resolveTargetElement(currentStep);
+        if (!resolved || !resolved.element || !form.contains(resolved.element)) {
+            return;
+        }
+
         const required = form.querySelectorAll('[required], [aria-required="true"]');
-        let missing = [];
+        const missingLabels = [];
+        const missingElements = [];
         required.forEach(el => {
-            if (!el.value.trim()) missing.push(el.name || el.placeholder || "Unknown Field");
+            const isMissing = (el.type === 'checkbox' || el.type === 'radio')
+                ? !el.checked
+                : !String(el.value || '').trim();
+            if (isMissing) {
+                missingLabels.push(el.name || el.placeholder || el.getAttribute('aria-label') || 'Unknown Field');
+                missingElements.push(el);
+            }
         });
 
-        if (missing.length > 0) {
+        if (missingLabels.length > 0) {
             event.preventDefault();
             this.toggle(true);
-            this.addMessage('agent', `⚠️ Hold on! You missed required fields: <b>${missing.join(', ')}</b>.`, true);
+            const escapedLabels = missingLabels.map(label => this.escapeHtml(label)).join(', ');
+            this.addMessage('agent', `⚠️ Hold on! You missed required fields: <b>${escapedLabels}</b>.`, true);
 
-            // Highlight them
-            missing.forEach(name => {
-                const el = form.querySelector(`[name="${name}"]`) || form.querySelector(`[placeholder="${name}"]`);
-                if (el) el.style.border = "2px solid red";
+            // Highlight them directly without selector interpolation
+            missingElements.forEach(el => {
+                el.style.border = '2px solid red';
             });
         }
     }
@@ -491,6 +507,16 @@ class AgentSidebar {
 
     // --- MESSAGING SYSTEM (Typewriter) ---
 
+    escapeHtml(value) {
+        if (value === null || value === undefined) return '';
+        return String(value)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
     addMessage(role, text, isHtml = false) {
         // Apply Hallucination Guard for Agent in Auto Mode
         if (role === 'agent') {
@@ -503,13 +529,18 @@ class AgentSidebar {
         const bubble = document.createElement('div');
         bubble.className = `chat-bubble ${role}`;
 
-        if (role === 'user' || isHtml) {
-            // Immediate render for user or complex HTML
+        if (isHtml) {
+            // Only render HTML when caller explicitly passes sanitized HTML
             bubble.innerHTML = text;
             stream.appendChild(bubble);
             stream.scrollTop = stream.scrollHeight;
+        } else if (role === 'user') {
+            // Render user input strictly as plain text
+            bubble.textContent = text;
+            stream.appendChild(bubble);
+            stream.scrollTop = stream.scrollHeight;
         } else {
-            // Typewriter for Agent text
+            // Typewriter for Agent plain text
             bubble.classList.add('typewriter-cursor');
             stream.appendChild(bubble);
             this.typewriter(bubble, text);
@@ -572,7 +603,7 @@ class AgentSidebar {
                         if (msg.includes('invoked') || msg.includes('validated')) {
                             this.addMessage('agent', `🔄 <b>Extension Updated</b><br>Please refresh this page to reconnect to the agent.`, true);
                         } else {
-                            this.addMessage('agent', `❌ <b>System Error</b>: ${msg}`);
+                            this.addMessage('agent', `❌ <b>System Error</b>: ${this.escapeHtml(msg)}`, true);
                         }
                         console.error("Agent Runtime Error:", chrome.runtime.lastError);
                         return;
@@ -580,14 +611,14 @@ class AgentSidebar {
 
                     // Guard against missing response
                     if (!response) {
-                        this.addMessage('agent', "❌ <b>No response</b> from background – extension may have crashed.");
+                        this.addMessage('agent', "❌ <b>No response</b> from background – extension may have crashed.", true);
                         console.warn("Empty response from background.");
                         return;
                     }
 
                     if (this.demoMode) {
                         this.addMessage('agent',
-                            `<div class="debug-log">${JSON.stringify(response, null, 2)}</div>`, true);
+                            `<div class="debug-log">${this.escapeHtml(JSON.stringify(response, null, 2))}</div>`, true);
                     }
 
                     this.handlePlanResponse(response);
@@ -598,7 +629,7 @@ class AgentSidebar {
             if (e.message.includes('validated') || e.message.includes('context')) {
                 this.addMessage('agent', `🔄 <b>Extension Updated</b><br>Please refresh this page to reconnect the agent.`, true);
             } else {
-                this.addMessage('agent', `❌ <b>Connection Failed</b>: ${e.message}`);
+                this.addMessage('agent', `❌ <b>Connection Failed</b>: ${this.escapeHtml(e.message)}`, true);
             }
             this.setStatus('ready');
         }
@@ -627,17 +658,15 @@ class AgentSidebar {
         if (clarification_needed) {
             this.addMessage('agent', guidance_text);
         } else if (roadmap && roadmap.length > 0) {
-            // --- FEASIBILITY CHECK ---
+            // --- FEASIBILITY CHECK (Non-blocking advisory warnings) ---
             const feasibility = this.runFeasibilityCheck();
 
             if (feasibility.loginRequired) {
                 this.showLoginRequiredPrompt();
-                return;
             }
 
             if (feasibility.permissionIssue) {
                 this.showPermissionIssuePrompt(feasibility.permissionType);
-                return;
             }
 
             // Proceed with plan
@@ -721,11 +750,59 @@ class AgentSidebar {
         return result;
     }
 
-    detectLoginRequired() {
-        const pageText = document.body?.innerText?.toLowerCase() || '';
-        const title = document.title?.toLowerCase() || '';
+    isElementVisible(el) {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+            return false;
+        }
+        return el.offsetParent !== null || style.position === 'fixed';
+    }
 
-        // Check for login-related page indicators
+    getFocusedHeadingAndAlertTexts() {
+        const texts = [];
+        if (document.title) {
+            texts.push(document.title.trim().toLowerCase());
+        }
+        const candidates = document.querySelectorAll(
+            'h1, h2, h3, [role="alert"], [role="status"], .alert, .error, .warning, .permission-error'
+        );
+        candidates.forEach(el => {
+            if (!this.isElementVisible(el)) return;
+            const text = (el.innerText || el.textContent || '').trim().toLowerCase();
+            if (text && text.length <= 180) {
+                texts.push(text);
+            }
+        });
+        return texts;
+    }
+
+    detectLoginRequired() {
+        // 1. Visible password input
+        const passwordInputs = document.querySelectorAll('input[type="password"]');
+        for (const input of passwordInputs) {
+            if (this.isElementVisible(input)) {
+                return true;
+            }
+        }
+
+        // 2. Visible form with login-like action/id/name/class
+        const loginFormPattern = /\b(login|log-in|signin|sign-in|auth)\b/i;
+        const forms = document.querySelectorAll('form');
+        for (const form of forms) {
+            if (!this.isElementVisible(form)) continue;
+            const attrs = [
+                form.getAttribute('action') || '',
+                form.id || '',
+                form.getAttribute('name') || '',
+                typeof form.className === 'string' ? form.className : ''
+            ].join(' ');
+            if (loginFormPattern.test(attrs)) {
+                return true;
+            }
+        }
+
+        // 3. Specific short phrases in headings, alerts, or page title
         const loginIndicators = [
             'please log in',
             'please sign in',
@@ -733,36 +810,14 @@ class AgentSidebar {
             'sign in required',
             'you must be logged in',
             'authentication required',
-            'access denied',
             'please login to continue',
             'sign in to continue',
             'log in to access'
         ];
-
-        for (const indicator of loginIndicators) {
-            if (pageText.includes(indicator) || title.includes(indicator)) {
+        const focusedTexts = this.getFocusedHeadingAndAlertTexts();
+        for (const text of focusedTexts) {
+            if (loginIndicators.some(indicator => text.includes(indicator))) {
                 return true;
-            }
-        }
-
-        // Check for prominent login form as main content
-        const loginForms = document.querySelectorAll('form');
-        for (const form of loginForms) {
-            const formText = form.innerText?.toLowerCase() || '';
-            const hasPasswordField = form.querySelector('input[type="password"]');
-            const hasLoginButton = Array.from(form.querySelectorAll('button, input[type="submit"]'))
-                .some(btn => {
-                    const text = (btn.innerText || btn.value || '').toLowerCase();
-                    return text.includes('log in') || text.includes('sign in') || text.includes('login');
-                });
-
-            // If there's a password field AND login button AND minimal other fields
-            if (hasPasswordField && hasLoginButton) {
-                const allInputs = form.querySelectorAll('input:not([type="hidden"]):not([type="submit"])');
-                if (allInputs.length <= 3) {
-                    // Likely a login form as main page content
-                    return true;
-                }
             }
         }
 
@@ -770,32 +825,20 @@ class AgentSidebar {
     }
 
     detectPermissionIssues() {
-        const pageText = document.body?.innerText?.toLowerCase() || '';
+        const focusedTexts = this.getFocusedHeadingAndAlertTexts();
 
-        // Check for permission-related text
         const permissionPatterns = {
-            'admin': ['admin only', 'administrator required', 'admin access required', 'requires admin'],
-            'subscription': ['upgrade required', 'premium only', 'subscribers only', 'upgrade to access'],
-            'pending': ['pending approval', 'awaiting approval', 'under review'],
-            'restricted': ['restricted access', 'not authorized', 'insufficient permissions', 'permission denied']
+            'admin': ['administrator required', 'admin access required', 'requires admin', 'requires administrator', 'admin privileges required'],
+            'subscription': ['upgrade required', 'upgrade to access', 'subscription required', 'subscribers only'],
+            'pending': ['pending approval', 'awaiting approval'],
+            'restricted': ['restricted access', 'not authorized', 'insufficient permissions', 'permission denied', 'access denied', '403 forbidden']
         };
 
         for (const [type, patterns] of Object.entries(permissionPatterns)) {
-            for (const pattern of patterns) {
-                if (pageText.includes(pattern)) {
+            for (const text of focusedTexts) {
+                if (patterns.some(pattern => text.includes(pattern))) {
                     return type;
                 }
-            }
-        }
-
-        // Check for disabled/readonly elements that might indicate permission issues
-        const disabledButtons = document.querySelectorAll('button[disabled], input[disabled], [aria-disabled="true"]');
-        const badges = document.querySelectorAll('[class*="badge"], [class*="tag"], [class*="label"]');
-
-        for (const badge of badges) {
-            const text = badge.innerText?.toLowerCase() || '';
-            if (text.includes('admin') || text.includes('locked') || text.includes('disabled')) {
-                return 'restricted';
             }
         }
 
@@ -853,11 +896,11 @@ class AgentSidebar {
             <div class="plan-card" id="${promptId}" style="border-left: 2px solid #B85450;">
                 <div style="font-weight: 600; color: #4E342E; margin-bottom: 8px;">Permission Notice</div>
                 <div style="font-size: 13px; color: #2E2E2E; margin-bottom: 12px;">
-                    ${message}
+                    ${this.escapeHtml(message)}
                 </div>
                 <div style="display: flex; gap: 8px;">
                     <button class="action-btn" id="find-help-${this.instanceId}" style="flex: 1;">Find help/contact</button>
-                    <button class="action-btn" id="proceed-anyway-${this.instanceId}" style="flex: 1; background: transparent; border: 1px solid #E0D6D1;">Proceed anyway</button>
+                    <button class="action-btn" id="proceed-anyway-${this.instanceId}" style="flex: 1; background: transparent; border: 1px solid #E0D6D1;">Dismiss</button>
                 </div>
             </div>
         `;
@@ -877,8 +920,6 @@ class AgentSidebar {
             if (proceedBtn) {
                 proceedBtn.onclick = () => {
                     if (prompt) prompt.remove();
-                    // Allow proceeding - they acknowledged the warning
-                    this.addMessage('agent', 'Noted. You can ask me again when ready.');
                 };
             }
         }, 50);
@@ -959,17 +1000,20 @@ class AgentSidebar {
 
         tasks.forEach(task => {
             const timeAgo = this.formatTimeAgo(task.savedAt);
+            const rawGoal = task.goal || 'Unnamed task';
+            const truncatedGoal = rawGoal.length > 50 ? `${rawGoal.substring(0, 50)}...` : rawGoal;
+            const safeTaskId = this.escapeHtml(task.id);
             html += `
                 <div style="padding: 10px; margin-bottom: 8px; background: #FAF7F5; border-radius: 6px; border: 1px solid #E0D6D1;">
                     <div style="font-size: 13px; font-weight: 500; color: #2E2E2E; margin-bottom: 4px;">
-                        ${task.goal?.substring(0, 50) || 'Unnamed task'}${task.goal?.length > 50 ? '...' : ''}
+                        ${this.escapeHtml(truncatedGoal)}
                     </div>
                     <div style="font-size: 11px; color: #6B6B6B; margin-bottom: 8px;">
-                        Step ${task.currentStep + 1} of ${task.totalSteps} • ${timeAgo}
+                        Step ${task.currentStep + 1} of ${task.totalSteps} • ${this.escapeHtml(timeAgo)}
                     </div>
                     <div style="display: flex; gap: 6px;">
-                        <button class="action-btn resume-task-btn" data-task-id="${task.id}" style="flex: 1; font-size: 11px; padding: 6px;">Resume</button>
-                        <button class="action-btn forget-task-btn" data-task-id="${task.id}" style="flex: 0; font-size: 11px; padding: 6px 10px; background: transparent; border: 1px solid #E0D6D1; color: #6B6B6B;">Forget</button>
+                        <button class="action-btn resume-task-btn" data-task-id="${safeTaskId}" style="flex: 1; font-size: 11px; padding: 6px;">Resume</button>
+                        <button class="action-btn forget-task-btn" data-task-id="${safeTaskId}" style="flex: 0; font-size: 11px; padding: 6px 10px; background: transparent; border: 1px solid #E0D6D1; color: #6B6B6B;">Forget</button>
                     </div>
                 </div>
             `;
@@ -1035,7 +1079,7 @@ class AgentSidebar {
             <div class="plan-card" style="max-height: 350px; overflow-y: auto;">
                 <div class="plan-title">📄 Page Overview</div>
                 <div style="margin: 10px 0; font-size: 14px; color: #1e293b; line-height: 1.6;">
-                    ${desc.overview || 'This page appears to contain interactive content.'}
+                    ${this.escapeHtml(desc.overview || 'This page appears to contain interactive content.')}
                 </div>
         `;
 
@@ -1044,7 +1088,7 @@ class AgentSidebar {
                 <div style="margin-top: 12px;">
                     <div style="font-weight: 600; color: #4338ca; font-size: 13px; margin-bottom: 6px;">📑 Main Sections</div>
                     <ol style="margin: 0; padding-left: 20px; font-size: 13px; color: #374151;">
-                        ${desc.main_sections.map(s => `<li style="margin-bottom: 4px;">${s}</li>`).join('')}
+                        ${desc.main_sections.map(s => `<li style="margin-bottom: 4px;">${this.escapeHtml(s)}</li>`).join('')}
                     </ol>
                 </div>
             `;
@@ -1055,7 +1099,7 @@ class AgentSidebar {
                 <div style="margin-top: 12px;">
                     <div style="font-weight: 600; color: #4338ca; font-size: 13px; margin-bottom: 6px;">🎛️ Interactive Elements</div>
                     <ul style="margin: 0; padding-left: 20px; font-size: 13px; color: #374151;">
-                        ${desc.interactive_elements.map(e => `<li style="margin-bottom: 4px;">${e}</li>`).join('')}
+                        ${desc.interactive_elements.map(e => `<li style="margin-bottom: 4px;">${this.escapeHtml(e)}</li>`).join('')}
                     </ul>
                 </div>
             `;
@@ -1066,7 +1110,7 @@ class AgentSidebar {
                 <div style="margin-top: 12px;">
                     <div style="font-weight: 600; color: #4338ca; font-size: 13px; margin-bottom: 6px;">📝 Forms Available</div>
                     <ul style="margin: 0; padding-left: 20px; font-size: 13px; color: #374151;">
-                        ${desc.forms_available.map(f => `<li style="margin-bottom: 4px;">${f}</li>`).join('')}
+                        ${desc.forms_available.map(f => `<li style="margin-bottom: 4px;">${this.escapeHtml(f)}</li>`).join('')}
                     </ul>
                 </div>
             `;
@@ -1088,9 +1132,9 @@ class AgentSidebar {
             const actionLabel = this.formatAction(step.action);
             instructionsHtml += `
                 <div style="padding: 12px; margin-bottom: 10px; background: ${index % 2 === 0 ? '#f8fafc' : '#fff'}; border-radius: 8px; border-left: 3px solid #6366f1;">
-                    <div style="font-weight: 700; color: #4338ca; margin-bottom: 6px;">Step ${index + 1}: ${actionLabel}</div>
-                    <div style="font-size: 14px; color: #1e293b; margin-bottom: 4px;"><b>What to do:</b> ${step.target_hint}</div>
-                    <div style="font-size: 13px; color: #64748b;">💡 ${step.reasoning}</div>
+                    <div style="font-weight: 700; color: #4338ca; margin-bottom: 6px;">Step ${index + 1}: ${this.escapeHtml(actionLabel)}</div>
+                    <div style="font-size: 14px; color: #1e293b; margin-bottom: 4px;"><b>What to do:</b> ${this.escapeHtml(step.target_hint)}</div>
+                    <div style="font-size: 13px; color: #64748b;">💡 ${this.escapeHtml(step.reasoning)}</div>
                 </div>
             `;
         });
@@ -1125,10 +1169,10 @@ class AgentSidebar {
                 <div class="plan-title">Step ${stepNum} of ${totalSteps}</div>
                 <div style="margin: 10px 0; line-height: 1.7; font-size: 14px;">
                     <div style="margin-bottom: 8px;">
-                        <span style="background: #e0e7ff; color: #4338ca; padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 600;">${actionLabel}</span>
+                        <span style="background: #e0e7ff; color: #4338ca; padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 600;">${this.escapeHtml(actionLabel)}</span>
                     </div>
-                    <div style="font-size: 15px; font-weight: 500; color: #1e293b;">${step.target_hint}</div>
-                    <div style="font-size: 13px; color: #64748b; margin-top: 6px;">${step.reasoning}</div>
+                    <div style="font-size: 15px; font-weight: 500; color: #1e293b;">${this.escapeHtml(step.target_hint)}</div>
+                    <div style="font-size: 13px; color: #64748b; margin-top: 6px;">${this.escapeHtml(step.reasoning)}</div>
                 </div>
                 <div style="display: flex; gap: 8px;">
                     <button class="action-btn" id="${showMeBtnId}" style="flex: 1; background: #f0f4ff; color: #4338ca;">Show me</button>
@@ -1247,7 +1291,7 @@ class AgentSidebar {
             this.addMessage('agent', `
                 <div style="background: linear-gradient(135deg, #fef2f2, #fee2e2); border-left: 3px solid #ef4444; padding: 12px; border-radius: 8px;">
                     <div style="font-weight: 700; color: #dc2626; margin-bottom: 6px;">🔐 Protected Action</div>
-                    <div style="font-size: 13px; color: #7f1d1d;">${result.blockedReason}</div>
+                    <div style="font-size: 13px; color: #7f1d1d;">${this.escapeHtml(result.blockedReason)}</div>
                 </div>
             `, true);
             return;
@@ -1258,7 +1302,7 @@ class AgentSidebar {
             this.highlightElement(result.element);
         } else if (result.confidence >= 0.3) {
             this.highlightElement(result.element);
-            this.addMessage('agent', `💡 I found something that looks right. Please verify this is: <b>${step.target_hint}</b>`, true);
+            this.addMessage('agent', `💡 I found something that looks right. Please verify this is: <b>${this.escapeHtml(step.target_hint)}</b>`, true);
         } else {
             // PHASE 8: REQUIRED GATE CHECK
             const gate = this.detectRequiredGate();
@@ -1267,8 +1311,8 @@ class AgentSidebar {
                     <div style="background: linear-gradient(135deg, #FFF9C4, #FFF59D); border-left: 3px solid #FBC02D; padding: 12px; border-radius: 8px;">
                         <div style="font-weight: 700; color: #F57F17; margin-bottom: 6px;">🚧 Manual Intervention Required</div>
                         <div style="font-size: 13px; color: #4E342E;">
-                            <b>I paused because:</b> ${gate.reason}<br><br>
-                            This is a <b>${gate.type}</b> step. Please complete this manually, then click "Done" below.
+                            <b>I paused because:</b> ${this.escapeHtml(gate.reason)}<br><br>
+                            This is a <b>${this.escapeHtml(gate.type)}</b> step. Please complete this manually, then click "Done" below.
                         </div>
                     </div>
                 `, true);
@@ -1282,9 +1326,9 @@ class AgentSidebar {
                     <div style="background: linear-gradient(135deg, #FFF5F5, #FFEBEB); border-left: 3px solid #D32F2F; padding: 12px; border-radius: 8px;">
                         <div style="font-weight: 700; color: #B71C1C; margin-bottom: 6px;">⚠️ Context Mismatch</div>
                         <div style="font-size: 13px; color: #4E342E;">
-                            <b>I stopped here because:</b> ${mismatch.reason}<br><br>
-                            I expected: <b>${mismatch.expected}</b><br>
-                            I see: <b>${mismatch.currentType}</b>
+                            <b>I stopped here because:</b> ${this.escapeHtml(mismatch.reason)}<br><br>
+                            I expected: <b>${this.escapeHtml(mismatch.expected)}</b><br>
+                            I see: <b>${this.escapeHtml(mismatch.currentType)}</b>
                         </div>
                     </div>
                 `, true);
@@ -1388,7 +1432,10 @@ class AgentSidebar {
 
         // 1. Try exact ID match (highest confidence)
         if (step.target_id) {
-            element = document.querySelector(`[data-agent-id="${step.target_id}"]`);
+            const escapedId = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+                ? CSS.escape(String(step.target_id))
+                : String(step.target_id).replace(/["\\]/g, '\\$&');
+            element = document.querySelector(`[data-agent-id="${escapedId}"]`);
             if (element) {
                 // SAFETY CHECK: Block sensitive fields
                 if (element.type === 'password') {
@@ -1668,7 +1715,7 @@ class AgentSidebar {
 
                 if (this.currentStepIndex < this.currentRoadmap.length) {
                     this.addMessage('agent', `🔄 <b>Welcome back!</b> Continuing from Step ${this.currentStepIndex + 1} of ${state.roadmap.length}.`, true);
-                    this.addMessage('agent', `🎯 Goal: <b>${state.goal}</b>`, true);
+                    this.addMessage('agent', `🎯 Goal: <b>${this.escapeHtml(state.goal)}</b>`, true);
                     this.renderStepper(state.roadmap, this.currentStepIndex);
                     this.showCurrentStep();
                 }
@@ -1680,7 +1727,7 @@ class AgentSidebar {
         if (this.currentRoadmap && this.currentStepIndex < this.currentRoadmap.length) {
             const step = this.currentRoadmap[this.currentStepIndex];
             const actionLabel = this.formatAction(step.action);
-            this.addMessage('agent', `Current step: <b>${actionLabel}</b> ${step.target_hint}`, true);
+            this.addMessage('agent', `Current step: <b>${this.escapeHtml(actionLabel)}</b> ${this.escapeHtml(step.target_hint)}`, true);
         } else {
             this.addMessage('agent', "No active task. Ask me something to get started.");
         }
@@ -1710,7 +1757,7 @@ class AgentSidebar {
             <div class="plan-card" style="max-height: 400px; overflow-y: auto;">
                 <div class="plan-title">Page Overview</div>
                 <div style="margin: 12px 0; font-size: 14px; color: #2E2E2E; line-height: 1.6;">
-                    ${pagePurpose}
+                    ${this.escapeHtml(pagePurpose)}
                 </div>
         `;
 
@@ -1719,7 +1766,7 @@ class AgentSidebar {
                 <div style="margin-top: 14px;">
                     <div style="font-weight: 600; color: #4E342E; font-size: 13px; margin-bottom: 8px;">Primary Actions Available</div>
                     <ul style="margin: 0; padding-left: 18px; font-size: 13px; color: #2E2E2E; line-height: 1.7;">
-                        ${primaryActions.map(a => `<li>${a}</li>`).join('')}
+                        ${primaryActions.map(a => `<li>${this.escapeHtml(a)}</li>`).join('')}
                     </ul>
                 </div>
             `;
@@ -1730,7 +1777,7 @@ class AgentSidebar {
                 <div style="margin-top: 14px;">
                     <div style="font-weight: 600; color: #6D4C41; font-size: 13px; margin-bottom: 8px;">Other Options</div>
                     <ul style="margin: 0; padding-left: 18px; font-size: 13px; color: #6B6B6B; line-height: 1.7;">
-                        ${secondaryActions.map(a => `<li>${a}</li>`).join('')}
+                        ${secondaryActions.map(a => `<li>${this.escapeHtml(a)}</li>`).join('')}
                     </ul>
                 </div>
             `;
@@ -1741,7 +1788,7 @@ class AgentSidebar {
                 <div style="margin-top: 14px;">
                     <div style="font-weight: 600; color: #4E342E; font-size: 13px; margin-bottom: 8px;">Forms on This Page</div>
                     <ul style="margin: 0; padding-left: 18px; font-size: 13px; color: #2E2E2E; line-height: 1.7;">
-                        ${formDescriptions.map(f => `<li>${f}</li>`).join('')}
+                        ${formDescriptions.map(f => `<li>${this.escapeHtml(f)}</li>`).join('')}
                     </ul>
                 </div>
             `;
@@ -3154,7 +3201,7 @@ class AgentSidebar {
 
         const html = `
             <div class="plan-card" style="border-left: 2px solid #C9A24D; padding: 12px;">
-                <div style="font-size: 13px; color: #2E2E2E; margin-bottom: 10px;">${previewText}</div>
+                <div style="font-size: 13px; color: #2E2E2E; margin-bottom: 10px;">${this.escapeHtml(previewText)}</div>
                 <div style="display: flex; gap: 8px;">
                     <button class="action-btn" id="tier2-approve-${this.instanceId}" style="flex: 1; background: #4E342E; color: white;">Proceed</button>
                     <button class="action-btn" id="tier2-cancel-${this.instanceId}" style="flex: 0; padding: 8px 16px; background: transparent; border: 1px solid #E0D6D1;">Cancel</button>
@@ -3216,10 +3263,10 @@ class AgentSidebar {
         const html = `
             <div class="plan-card" style="border-left: 2px solid #C9A24D; padding: 12px;">
                 <div style="font-size: 13px; color: #2E2E2E; margin-bottom: 8px;">
-                    ${reason}. Here's how to do it manually:
+                    ${this.escapeHtml(reason)}. Here's how to do it manually:
                 </div>
                 <div style="font-size: 12px; color: #4E342E; margin-bottom: 8px; padding: 8px; background: #F5F0ED; border-radius: 4px;">
-                    1. Locate "${target}" on the page<br>
+                    1. Locate "${this.escapeHtml(target)}" on the page<br>
                     2. Click on it directly<br>
                     3. Complete any required fields
                 </div>
@@ -3326,8 +3373,8 @@ class AgentSidebar {
                         <div style="display: flex; align-items: center; gap: 8px;">
                             <span style="font-size: 14px;">${actionIcon}</span>
                             <div>
-                                <div style="font-weight: 500; font-size: 13px; color: #166534;">${this.formatActionName(action.action)}</div>
-                                <div style="font-size: 11px; color: #4B5563;">${action.target}</div>
+                                <div style="font-weight: 500; font-size: 13px; color: #166534;">${this.escapeHtml(this.formatActionName(action.action))}</div>
+                                <div style="font-size: 11px; color: #4B5563;">${this.escapeHtml(action.target)}</div>
                             </div>
                         </div>
                     </div>
@@ -3343,7 +3390,7 @@ class AgentSidebar {
                     <div style="font-weight: 500; color: #991B1B; font-size: 12px; margin-bottom: 4px;">Will NOT automate:</div>
             `;
             blockedActions.forEach(action => {
-                html += `<div style="font-size: 11px; color: #7F1D1D;">• ${action.blockReason}</div>`;
+                html += `<div style="font-size: 11px; color: #7F1D1D;">• ${this.escapeHtml(action.blockReason)}</div>`;
             });
             html += `</div>`;
         }
@@ -3463,8 +3510,8 @@ class AgentSidebar {
                     <div style="background: linear-gradient(135deg, #FFF9C4, #FFF59D); border-left: 3px solid #FBC02D; padding: 12px; border-radius: 8px;">
                         <div style="font-weight: 700; color: #F57F17; margin-bottom: 6px;">🚧 Manual Intervention Required</div>
                         <div style="font-size: 13px; color: #4E342E;">
-                            <b>I paused because:</b> ${gate.reason}<br><br>
-                            This is a <b>${gate.type}</b> step that requires your direct attention. I cannot automate this for security reasons.<br>
+                            <b>I paused because:</b> ${this.escapeHtml(gate.reason)}<br><br>
+                            This is a <b>${this.escapeHtml(gate.type)}</b> step that requires your direct attention. I cannot automate this for security reasons.<br>
                             <div style="margin-top: 8px; font-size: 11px; color: #666;">Completing this manually will restore normal operation.</div>
                         </div>
                     </div>
@@ -3489,8 +3536,8 @@ class AgentSidebar {
                             <div style="font-weight: 700; color: #B71C1C; margin-bottom: 6px;">🛑 Auto-Mode Stopped</div>
                             <div style="font-size: 13px; color: #4E342E;">
                                 <b>Context Mismatch Detected:</b><br>
-                                I expected to find "<b>${target}</b>" on a <b>${mismatch.expected}</b>, but I see a <b>${mismatch.currentType}</b> page.<br><br>
-                                <i>${mismatch.reason}</i>
+                                I expected to find "<b>${this.escapeHtml(target)}</b>" on a <b>${this.escapeHtml(mismatch.expected)}</b>, but I see a <b>${this.escapeHtml(mismatch.currentType)}</b> page.<br><br>
+                                <i>${this.escapeHtml(mismatch.reason)}</i>
                             </div>
                         </div>
                     `, true);
@@ -3552,7 +3599,7 @@ class AgentSidebar {
         candidates.slice(0, 3).forEach((cand, idx) => {
             candidatesHtml += `
                 <button class="action-btn" id="clarify-opt-${idx}-${this.instanceId}" style="width: 100%; margin-bottom: 6px; text-align: left; font-size: 11px; padding: 6px 10px; background: #FFF; border: 1px solid #E0D6D1; color: #4E342E;">
-                    ${idx + 1}. "${cand.text}" <span style="opacity: 0.6; font-size: 10px;">(Score: ${(cand.score * 10).toFixed(0)})</span>
+                    ${idx + 1}. "${this.escapeHtml(cand.text)}" <span style="opacity: 0.6; font-size: 10px;">(Score: ${(cand.score * 10).toFixed(0)})</span>
                 </button>
             `;
         });
@@ -3560,7 +3607,7 @@ class AgentSidebar {
         const html = `
             <div class="plan-card" id="${promptId}" style="border-left: 2px solid #C9A24D; padding: 12px;">
                 <div style="font-size: 13px; color: #2E2E2E; margin-bottom: 8px;">
-                    I found multiple options for "<b>${targetDesc}</b>". Which one?
+                    I found multiple options for "<b>${this.escapeHtml(targetDesc)}</b>". Which one?
                 </div>
                 <div style="margin-bottom: 8px;">
                     ${candidatesHtml}
@@ -3962,7 +4009,7 @@ class AgentSidebar {
                 </div>
                 <div class="perception-content" style="margin-top: 10px;">
                     <div style="font-size: 14px; font-weight: 600; color: #1e293b; margin-bottom: 8px;">
-                        ${perception.summary}
+                        ${this.escapeHtml(perception.summary)}
                     </div>
                     <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px;">
                         <div style="background: #f0f4ff; padding: 8px; border-radius: 6px; text-align: center;">
@@ -3986,7 +4033,7 @@ class AgentSidebar {
                         <div style="margin-top: 12px;">
                             <div style="font-size: 11px; color: #64748b; margin-bottom: 4px;">Detected Actions:</div>
                             <div style="display: flex; flex-wrap: wrap; gap: 4px;">
-                                ${perception.actions.map(a => `<span style="background: #e0e7ff; color: #4338ca; padding: 2px 8px; border-radius: 10px; font-size: 11px;">${a}</span>`).join('')}
+                                ${perception.actions.map(a => `<span style="background: #e0e7ff; color: #4338ca; padding: 2px 8px; border-radius: 10px; font-size: 11px;">${this.escapeHtml(a)}</span>`).join('')}
                             </div>
                         </div>
                     ` : ''}
@@ -4048,8 +4095,8 @@ class AgentSidebar {
             }
         });
 
-        // Build summary
-        let summary = `I see a <b>${pageType}</b>`;
+        // Build summary as plain text (escaped when rendered into HTML)
+        let summary = `I see a ${pageType}`;
         if (title.length > 40) {
             summary += ` called "${title.substring(0, 40)}..."`;
         } else {
@@ -4317,7 +4364,7 @@ class AgentSidebar {
             <div class="plan-card" id="${promptId}" style="border-left: 3px solid #607D8B; padding: 12px; background: #F5F5F5;">
                 <div style="font-weight: 700; color: #455A64; margin-bottom: 6px;">🤔 I couldn't do this automatically</div>
                 <div style="font-size: 13px; color: #263238; margin-bottom: 10px; line-height: 1.4;">
-                    <b>Reason:</b> ${reason}<br>
+                    <b>Reason:</b> ${this.escapeHtml(reason)}<br>
                     ${analysis.guidance}
                 </div>
                 <div style="display: flex; gap: 8px;">
@@ -4390,7 +4437,11 @@ function getCleanSnapshot() {
 }
 
 function smoothFocus(targetId) {
-    const target = document.querySelector(`[data-agent-id="${targetId}"]`);
+    if (!targetId) return false;
+    const escapedId = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+        ? CSS.escape(String(targetId))
+        : String(targetId).replace(/["\\]/g, '\\$&');
+    const target = document.querySelector(`[data-agent-id="${escapedId}"]`);
     if (!target) return false;
     if (target.type === 'password') return false;
 
