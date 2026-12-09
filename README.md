@@ -20,11 +20,9 @@ An intelligent Chrome Extension that acts as an "Agentic UX Navigator," bridging
 4.  Click **Load unpacked** and select the directory containing this repository.
 5.  The "AI Web Guide" extension should now be active.
 
-## Configuration
+## Local model setup
 
-The extension requires a Groq API Key to function.
-1.  Open `content.js`.
-2.  Replace the placeholder or existing key in the `GROQ_API_KEY` constant with your valid Groq API Key.
+The extension sends model requests from the browser content script. For a local demonstration, use an isolated browser profile, a synthetic page and credentials stored in an unpublished local copy. Treat that copy as local configuration and keep it out of version control.
 
 ## Usage
 
