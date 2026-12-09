@@ -1,6 +1,6 @@
 # Innovx Crew browser assistant
-The Chromium extension uses an injected sidebar and a background worker to support a browser-based assistant workflow.
+The Chromium extension runs the [content script](../content.js) on matching pages and renders an injected sidebar. The current manifest registers the content script. A separate `background.js` file contains experimental code.
 ## Run and discuss
-Review [permissions](../manifest.json), [page injection](../content.js) and the [background worker](../background.js). Load the root directory in a separate browser profile using the unpacked-extension procedure in [the README](../README.md). Demonstrate on a synthetic page with optional provider behavior disabled unless configured.
+Review the [manifest permissions](../manifest.json) and [page injection](../content.js). Follow the unpacked-extension procedure in [the README](../README.md) using a separate browser profile. Use a synthetic page for demonstrations.
 ## Next steps
 Document the data sent beyond the browser, narrow access to needed permissions and record behavior when the provider fails. Team attribution should be confirmed before publishing this case study.
